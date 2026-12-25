@@ -1,11 +1,8 @@
 # W515 Linux 6.18.68 Hardware Enablement / W515 Linux 6.18.68 硬件适配
 
-A sanitized open-source collection of self-authored Linux 6.18.68 (arm64) kernel
-patches, device-tree fixups, configuration fragments, system integration scripts
-and engineering notes for the Kirin 990 based W515 platform.
+A sanitized open-source collection of out-of-tree Linux 6.18.68 (arm64) porting patches, device-tree fixups, configuration fragments, system integration scripts and engineering notes for the Kirin 990 based W515 platform.
 
-面向 Kirin 990 平台 W515 的脱敏开源资料集合，包含自研 Linux 6.18.68 (arm64)
-内核补丁、设备树 fixup、内核配置片段、系统集成脚本与工程文档。
+面向 Kirin 990 平台 W515 的脱敏开源资料集合，包含平台适配 Linux 6.18.68 (arm64) 内核补丁、设备树 fixup、内核配置片段、系统集成脚本与工程文档。
 
 > This repository contains no vendor firmware, Windows VM images, ISO files,
 > proprietary binaries or private credentials.
