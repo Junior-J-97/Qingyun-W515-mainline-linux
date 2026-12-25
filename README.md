@@ -131,7 +131,10 @@ binary artifacts.
 
 ## Acknowledgements / 致谢
 
-Thanks to the Linux kernel, Debian, KDE Plasma, Mesa/Panfrost, QEMU and
-open-source hardware-enablement communities whose documentation and code made
-this work possible. All third-party trademarks remain the property of their
-respective owners.
+Special thanks to **[@liuwang97](https://github.com/liuwang97)** and the **[linux-l410](https://github.com/liuwang97/linux-l410)** / **[l410-mainline](https://github.com)** projects for Huawei Qingyun L410 (Kirin 990). The Kirin 990 base driver framework (`kirin990-dss`, `hisi-vdec`, `ufs-kirin`, `dwc3-kirin990`, `hi6405`, `L410INIT` initramfs, and DT fixup workflow) originated from that upstream work and made this W515 desktop port possible.
+
+Thanks also to the Linux kernel, Debian, KDE Plasma, Mesa/Panfrost, QEMU, and broader open-source hardware-enablement communities whose documentation and code supported this project. All third-party trademarks remain the property of their respective owners.
+
+特别感谢 **[@liuwang97](https://github.com/liuwang97)** 及其开源项目 **[linux-l410](https://github.com/liuwang97/linux-l410)** 与 **[l410-mainline](https://github.com)**（华为擎云 L410 主线内核适配）。本项目所使用的麒麟 990 基础驱动框架（包括 `kirin990-dss`、`hisi-vdec`、`ufs-kirin`、`dwc3-kirin990`、`hi6405`、`L410INIT` 早期引导及设备树 fixup 机制）均承接自该上游工作，在此基础上完成了针对华为擎云 W515 台式机平台的显示链路、虚拟化与外设适配。
+
+同时感谢 Linux 内核、Debian、KDE Plasma、Mesa/Panfrost、QEMU 以及广大开源硬件适配社区提供的代码与文档支持。所有第三方商标均归其各自所有者所有。
