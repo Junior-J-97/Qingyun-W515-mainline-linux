@@ -43,7 +43,7 @@ A sanitized open-source collection of out-of-tree Linux 6.18.68 (arm64) porting 
 ## Repository Layout / 仓库结构
 
 ```text
-kernel/patches/stage1-28/   Historical self-authored bring-up and feature patches
+kernel/patches/stage1-28/   Historical bring-up and porting patches
 kernel/patches/stage29/     Stage29 display diagnostics and multi-resolution study
 kernel/patches/stage30/     Stage30 final joint-XOR RGB correction patch
 kernel/patches/stage31/     Stage31 software scaler + Stage31-RC2 DPTX fix
