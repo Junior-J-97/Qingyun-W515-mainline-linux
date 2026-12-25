@@ -1,0 +1,28 @@
+--- hw/intc/arm_gicv3_its.c.orig	2026-12-22 01:28:41.574605837 +0800
++++ hw/intc/arm_gicv3_its.c	2026-12-22 01:28:41.580475725 +0800
+@@ -1973,14 +1973,14 @@
+     s->baser[0] = FIELD_DP64(s->baser[0], GITS_BASER, TYPE,
+                              GITS_BASER_TYPE_DEVICE);
+     s->baser[0] = FIELD_DP64(s->baser[0], GITS_BASER, PAGESIZE,
+-                             GITS_BASER_PAGESIZE_64K);
++                             GITS_BASER_PAGESIZE_4K);
+     s->baser[0] = FIELD_DP64(s->baser[0], GITS_BASER, ENTRYSIZE,
+                              GITS_DTE_SIZE - 1);
+ 
+     s->baser[1] = FIELD_DP64(s->baser[1], GITS_BASER, TYPE,
+                              GITS_BASER_TYPE_COLLECTION);
+     s->baser[1] = FIELD_DP64(s->baser[1], GITS_BASER, PAGESIZE,
+-                             GITS_BASER_PAGESIZE_64K);
++                             GITS_BASER_PAGESIZE_4K);
+     s->baser[1] = FIELD_DP64(s->baser[1], GITS_BASER, ENTRYSIZE,
+                              GITS_CTE_SIZE - 1);
+ 
+@@ -1988,7 +1988,7 @@
+         s->baser[2] = FIELD_DP64(s->baser[2], GITS_BASER, TYPE,
+                                  GITS_BASER_TYPE_VPE);
+         s->baser[2] = FIELD_DP64(s->baser[2], GITS_BASER, PAGESIZE,
+-                                 GITS_BASER_PAGESIZE_64K);
++                                 GITS_BASER_PAGESIZE_4K);
+         s->baser[2] = FIELD_DP64(s->baser[2], GITS_BASER, ENTRYSIZE,
+                                  GITS_VPE_SIZE - 1);
+     }

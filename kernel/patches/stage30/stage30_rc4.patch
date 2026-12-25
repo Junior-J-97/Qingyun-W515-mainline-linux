@@ -1,0 +1,116 @@
+From 3ac33a3958ad39f2c993556dd3f95ef14884caa8 Mon Sep 17 00:00:00 2001
+From: OC DisplayLab <oc-displaylab@w515.local>
+Date: Thu, 24 Dec 2026 23:39:08 +0800
+Subject: [PATCH] drm/kirin990: Stage30-RC4 restore #33 MCTL takeover, add
+ software blit R/B swap only
+
+---
+ .../gpu/drm/hisilicon/kirin990/kirin990_drv.c | 54 +++++++++++++++++--
+ .../gpu/drm/hisilicon/kirin990/kirin990_drv.h |  3 ++
+ 2 files changed, 52 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/gpu/drm/hisilicon/kirin990/kirin990_drv.c b/drivers/gpu/drm/hisilicon/kirin990/kirin990_drv.c
+index 59d326b9c..63fcda6b1 100644
+--- a/drivers/gpu/drm/hisilicon/kirin990/kirin990_drv.c
++++ b/drivers/gpu/drm/hisilicon/kirin990/kirin990_drv.c
+@@ -606,7 +606,9 @@ static void kirin_dp_blit(struct kirin_dss *k, struct drm_framebuffer *fb,
+ 	const unsigned int cx = w / 2, cy = h / 2;
+ 	const u8 *src;
+ 	u8 *dst = dst_wb;
+-	unsigned int y;
++	unsigned int x, y;
++	u32 dfc_reg, dfc_field;
++	bool swap_rb;
+ 	void *map;
+ 
+ 	if (!dst || !obj || !h || !w)
+@@ -621,9 +623,43 @@ static void kirin_dp_blit(struct kirin_dss *k, struct drm_framebuffer *fb,
+ 	 */
+ 	dcache_clean_inval_poc((unsigned long)src,
+ 			       (unsigned long)src + src_size);
++
++	/*
++	 * Stage30-RC4: read actual ch2 DFC_DISP_FMT on every blit; only
++	 * software copy behavior changes, no extra hardware register writes.
++	 * 0xc (DFC_FMT_ARGB8888) swaps red/blue relative to 0xa (XRGB8888);
++	 * swap R/B bytes during the copy (ARGB8888 <-> ABGR8888); 0xa keeps
++	 * the original memcpy order.
++	 */
++	dfc_reg = dss_rd(k, kirin_rch[k->ch].dma + DFC_BASE + DFC_DISP_FMT);
++	dfc_field = dfc_reg & GENMASK(5, 1);
++	swap_rb = (dfc_field == ((u32)DFC_FMT_ARGB8888 << 1));
++	if (!k->blit_dfc_logged || k->blit_dfc_last != dfc_field) {
++		k->blit_dfc_logged = true;
++		k->blit_dfc_last = dfc_field;
++		drm_info(&k->drm,
++			 "DP: blit DFC_FMT ch%u=%#x software R/B swap %s (ABGR8888<->ARGB8888)\n",
++			 k->ch, dfc_field, swap_rb ? "ON" : "OFF");
++	}
++
+ 	mutex_lock(&k->blit_lock);
+-	for (y = 0; y < h; y++)
+-		memcpy(dst + y * dst_pitch, src + y * fb->pitches[0], w * 4);
++	if (swap_rb) {
++		for (y = 0; y < h; y++) {
++			const u32 *srow = (const u32 *)(src + y * fb->pitches[0]);
++			u32 *drow = (u32 *)(dst + y * dst_pitch);
++
++			for (x = 0; x < w; x++) {
++				u32 v = srow[x];
++
++				drow[x] = (v & 0xff00ff00u) |
++					   ((v & 0x00ff0000u) >> 16) |
++					   ((v & 0x000000ffu) << 16);
++			}
++		}
++	} else {
++		for (y = 0; y < h; y++)
++			memcpy(dst + y * dst_pitch, src + y * fb->pitches[0], w * 4);
++	}
+ 	/* push the new frame out of the D-cache for the DSS DMA */
+ 	dcache_clean_poc((unsigned long)dst,
+ 			 (unsigned long)dst + (size_t)h * dst_pitch);
+@@ -635,9 +671,10 @@ static void kirin_dp_blit(struct kirin_dss *k, struct drm_framebuffer *fb,
+ 	if (!k->blit_logged && (k->last_src_px || k->last_dst_px)) {
+ 		k->blit_logged = true;
+ 		drm_info(&k->drm,
+-			 "DP: first blit src %pad px %#x -> dst %#x (blit %llu)\n",
++			 "DP: first blit src %pad px %#x -> dst %#x dfc=%#x swap_rb=%s (blit %llu)\n",
+ 			 &k->last_src_dma, k->last_src_px,
+-			 k->last_dst_px, k->blit_count);
++			 k->last_dst_px, dfc_field,
++			 swap_rb ? "on" : "off", k->blit_count);
+ 	}
+ 	mutex_unlock(&k->blit_lock);
+ 	memunmap(map);
+@@ -808,6 +845,13 @@ static void kirin_dp_scan_setup(struct kirin_dss *k,
+ 	dss_wr(k, DSS_MCTL_SYS + MCTL_RCH_FLUSH_EN(k->ch), 1);
+ 	dss_wr(k, k->mctl + MCTL_CTL_MUTEX, 0);
+ 
++	/*
++	 * Stage30-RC4: keep #33 takeover and MCTL flush writes byte-for-byte
++	 * intact; only record the actual ch2 DFC_DISP_FMT read-only.
++	 */
++	drm_info(&k->drm,
++		 "DP: scanout ch%u DFC_DISP_FMT=%#x (read-only)\n",
++		 k->ch, dss_rd(k, r->dma + DFC_BASE + DFC_DISP_FMT));
+ 	drm_info(&k->drm, "DP: scanout pinned to %pad (WB %px)\n",
+ 		 &k->scan_dma, k->scan_wb);
+ }
+diff --git a/drivers/gpu/drm/hisilicon/kirin990/kirin990_drv.h b/drivers/gpu/drm/hisilicon/kirin990/kirin990_drv.h
+index 9d284396f..f839c4e24 100755
+--- a/drivers/gpu/drm/hisilicon/kirin990/kirin990_drv.h
++++ b/drivers/gpu/drm/hisilicon/kirin990/kirin990_drv.h
+@@ -157,6 +157,9 @@ struct kirin_dss {
+ 	u32 last_dst_px;
+ 	u32 last_dram_px;
+ 	bool blit_logged;
++	/* Stage30-RC4: actual RCH2 DFC_FMT seen by the software blitter */
++	u32 blit_dfc_last;
++	bool blit_dfc_logged;
+ 	spinlock_t pinned_lock;		/* protects pinned_fb */
+ 	struct drm_framebuffer *pinned_fb;
+ 	struct delayed_work blit_work;
+-- 
+2.47.3
+

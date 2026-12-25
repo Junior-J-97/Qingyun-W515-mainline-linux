@@ -1,0 +1,30 @@
+From 3717363d596460227b11ade2ca0d01f1817887df Mon Sep 17 00:00:00 2001
+From: OC OvernightLab <oc-overnightlab@w515.local>
+Date: Fri, 25 Dec 2026 15:40:11 +0800
+Subject: [PATCH] drm/kirin990: Stage31-RC2 keep UEFI DPTX fixed by skipping
+ bridge reprogramming
+
+---
+ drivers/gpu/drm/hisilicon/kirin990/kirin990_dp.c | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/hisilicon/kirin990/kirin990_dp.c b/drivers/gpu/drm/hisilicon/kirin990/kirin990_dp.c
+index c031a2bd8..9bb614423 100644
+--- a/drivers/gpu/drm/hisilicon/kirin990/kirin990_dp.c
++++ b/drivers/gpu/drm/hisilicon/kirin990/kirin990_dp.c
+@@ -178,7 +178,11 @@ int kirin990_dp_bind(struct drm_encoder *encoder)
+ 	struct dw_dp_plat_data plat_data = {
+ 		.max_link_rate = 540000,	/* HBR2 */
+ 		.pixel_mode = DW_DP_MP_DUAL_PIXEL,
+-		.skip_link_train = false,
++		/*
++		 * Stage31-RC2: UEFI 已把 DPTX 锁定在固定 1920x1080@60；逻辑模式切换
++		 * 只能由软件缩放器消化，绝不能让 dw-dp 重新配置 DPTX VIDEO_CONFIG。
++		 */
++		.skip_link_train = true,
+ 	};
+ 	struct drm_bridge *next_bridge = NULL;
+ 	struct drm_connector *connector;
+-- 
+2.47.3
+

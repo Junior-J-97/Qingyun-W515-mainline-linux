@@ -1,0 +1,96 @@
+From 49f255cb58972420687084ef4c49bcc84fe75188 Mon Sep 17 00:00:00 2001
+From: OC DisplayLab <oc-displaylab@w515.local>
+Date: Thu, 24 Dec 2026 23:59:42 +0800
+Subject: [PATCH] drm/kirin990: Stage30-RC5 combine DFC_FMT and fb format for
+ software R/B swap
+
+---
+ .../gpu/drm/hisilicon/kirin990/kirin990_drv.c | 37 +++++++++++--------
+ .../gpu/drm/hisilicon/kirin990/kirin990_drv.h |  3 +-
+ 2 files changed, 24 insertions(+), 16 deletions(-)
+
+diff --git a/drivers/gpu/drm/hisilicon/kirin990/kirin990_drv.c b/drivers/gpu/drm/hisilicon/kirin990/kirin990_drv.c
+index 63fcda6b1..39e2e57c8 100644
+--- a/drivers/gpu/drm/hisilicon/kirin990/kirin990_drv.c
++++ b/drivers/gpu/drm/hisilicon/kirin990/kirin990_drv.c
+@@ -607,8 +607,8 @@ static void kirin_dp_blit(struct kirin_dss *k, struct drm_framebuffer *fb,
+ 	const u8 *src;
+ 	u8 *dst = dst_wb;
+ 	unsigned int x, y;
+-	u32 dfc_reg, dfc_field;
+-	bool swap_rb;
++	u32 dfc_reg, dfc_fmt, fb_fmt;
++	bool dfc_is_bgr, fb_is_bgr, swap_rb;
+ 	void *map;
+ 
+ 	if (!dst || !obj || !h || !w)
+@@ -625,21 +625,28 @@ static void kirin_dp_blit(struct kirin_dss *k, struct drm_framebuffer *fb,
+ 			       (unsigned long)src + src_size);
+ 
+ 	/*
+-	 * Stage30-RC4: read actual ch2 DFC_DISP_FMT on every blit; only
+-	 * software copy behavior changes, no extra hardware register writes.
+-	 * 0xc (DFC_FMT_ARGB8888) swaps red/blue relative to 0xa (XRGB8888);
+-	 * swap R/B bytes during the copy (ARGB8888 <-> ABGR8888); 0xa keeps
+-	 * the original memcpy order.
++	 * Stage30-RC5: combine the hardware DFC_FMT byte order and the source
++	 * framebuffer pixel format.  DFC 0xc is treated as ABGR/XBGR order and
++	 * 0xa as ARGB/XRGB order; KWin may allocate either AR24 or AB24.
++	 * Only swap R/B bytes in the CPU copy when the two byte orders differ;
++	 * no hardware register writes are added or changed here.
+ 	 */
+ 	dfc_reg = dss_rd(k, kirin_rch[k->ch].dma + DFC_BASE + DFC_DISP_FMT);
+-	dfc_field = dfc_reg & GENMASK(5, 1);
+-	swap_rb = (dfc_field == ((u32)DFC_FMT_ARGB8888 << 1));
+-	if (!k->blit_dfc_logged || k->blit_dfc_last != dfc_field) {
++	dfc_fmt = dfc_reg & GENMASK(5, 1);
++	fb_fmt = fb->format ? fb->format->format : 0;
++	dfc_is_bgr = (dfc_fmt == ((u32)DFC_FMT_ARGB8888 << 1)); /* 0xc */
++	fb_is_bgr = (fb_fmt == DRM_FORMAT_ABGR8888 ||
++		     fb_fmt == DRM_FORMAT_XBGR8888);
++	swap_rb = (dfc_is_bgr != fb_is_bgr);
++	if (!k->blit_dfc_logged || k->blit_dfc_last != dfc_fmt ||
++	    k->blit_fb_last != fb_fmt) {
+ 		k->blit_dfc_logged = true;
+-		k->blit_dfc_last = dfc_field;
++		k->blit_dfc_last = dfc_fmt;
++		k->blit_fb_last = fb_fmt;
+ 		drm_info(&k->drm,
+-			 "DP: blit DFC_FMT ch%u=%#x software R/B swap %s (ABGR8888<->ARGB8888)\n",
+-			 k->ch, dfc_field, swap_rb ? "ON" : "OFF");
++			 "DP: blit DFC_FMT ch%u dfc=%#x fb=%p4cc swap_rb=%s (dfc_bgr=%d fb_bgr=%d)\n",
++			 k->ch, dfc_fmt, &fb_fmt, swap_rb ? "ON" : "OFF",
++			 dfc_is_bgr, fb_is_bgr);
+ 	}
+ 
+ 	mutex_lock(&k->blit_lock);
+@@ -671,9 +678,9 @@ static void kirin_dp_blit(struct kirin_dss *k, struct drm_framebuffer *fb,
+ 	if (!k->blit_logged && (k->last_src_px || k->last_dst_px)) {
+ 		k->blit_logged = true;
+ 		drm_info(&k->drm,
+-			 "DP: first blit src %pad px %#x -> dst %#x dfc=%#x swap_rb=%s (blit %llu)\n",
++			 "DP: first blit src %pad px %#x -> dst %#x dfc=%#x fb=%p4cc swap_rb=%s (blit %llu)\n",
+ 			 &k->last_src_dma, k->last_src_px,
+-			 k->last_dst_px, dfc_field,
++			 k->last_dst_px, dfc_fmt, &fb_fmt,
+ 			 swap_rb ? "on" : "off", k->blit_count);
+ 	}
+ 	mutex_unlock(&k->blit_lock);
+diff --git a/drivers/gpu/drm/hisilicon/kirin990/kirin990_drv.h b/drivers/gpu/drm/hisilicon/kirin990/kirin990_drv.h
+index f839c4e24..bec496921 100755
+--- a/drivers/gpu/drm/hisilicon/kirin990/kirin990_drv.h
++++ b/drivers/gpu/drm/hisilicon/kirin990/kirin990_drv.h
+@@ -157,8 +157,9 @@ struct kirin_dss {
+ 	u32 last_dst_px;
+ 	u32 last_dram_px;
+ 	bool blit_logged;
+-	/* Stage30-RC4: actual RCH2 DFC_FMT seen by the software blitter */
++	/* Stage30-RC4/RC5: actual RCH2 DFC_FMT and source fb format seen by blitter */
+ 	u32 blit_dfc_last;
++	u32 blit_fb_last;
+ 	bool blit_dfc_logged;
+ 	spinlock_t pinned_lock;		/* protects pinned_fb */
+ 	struct drm_framebuffer *pinned_fb;
+-- 
+2.47.3
+

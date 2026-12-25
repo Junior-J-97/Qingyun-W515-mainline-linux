@@ -1,0 +1,4 @@
+# W515 Noon Lab 20261223: keep Renesas uPD720202 xHCI + downstream USB devices runtime-active
+# Renesas 0001:01:00.0 (uPD720202) occasionally hangs on Stop Endpoint when runtime PM/autosuspend is active.
+ACTION=="add|change", SUBSYSTEM=="pci", KERNEL=="0001:01:00.0", TEST=="power/control", ATTR{power/control}="on"
+ACTION=="add|change", SUBSYSTEM=="usb", DEVPATH=="*0001:01:00.0*", TEST=="power/control", ATTR{power/control}="on"

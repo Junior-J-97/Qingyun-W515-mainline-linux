@@ -1,0 +1,16 @@
+[Unit]
+Description=W515 xHCI/RTL8153 network watchdog (noon lab)
+After=network.target systemd-udevd.service
+ConditionPathExists=/usr/local/sbin/w515-usb-net-watchdog.sh
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/w515-usb-net-watchdog.sh
+Restart=always
+RestartSec=10
+Nice=10
+IOSchedulingClass=idle
+
+[Install]
+WantedBy=multi-user.target

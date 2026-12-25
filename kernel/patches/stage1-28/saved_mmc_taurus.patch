@@ -1,0 +1,10 @@
+--- <LIBVIRT_IMAGES>/hi1103-sdio-work/drafts/dw_mmc-hi3798cv200.c.orig	2026-10-08 09:41:41.000000000 +0800
++++ <LIBVIRT_IMAGES>/hi1103-sdio-work/src/linux-l410-6.18.54-l410.2/drivers/mmc/host/dw_mmc-hi3798cv200.c	2026-12-19 14:01:05.594946780 +0800
+@@ -183,6 +183,7 @@
+ 
+ static const struct of_device_id dw_mci_hi3798cv200_match[] = {
+ 	{ .compatible = "hisilicon,hi3798cv200-dw-mshc", },
++	{ .compatible = "hisilicon,taurus-dw-mshc", },
+ 	{},
+ };
+ 

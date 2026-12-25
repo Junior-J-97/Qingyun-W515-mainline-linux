@@ -1,0 +1,62 @@
+&{/dpe@E8400000} {
+	/delete-property/ iommus;
+	w515,output-dp;
+	regulator_vivobus-supply = <&{/regulator_ip@0xFFF05000/ip@0}>;
+};
+
+&{/mali@FE140000} {
+	compatible = "hisilicon,kirin990-mali", "arm,mali-bifrost";
+	interrupt-names = "job", "mmu", "gpu";
+	mali-supply = <&{/regulator_ip@0xFFF05000/ip@13}>;
+	hisilicon,pctrl = <&{/pctrl@fe02e000}>;
+	/delete-property/ system-coherency;
+	/delete-property/ gpu_outstanding;
+	/delete-property/ last-buffer;
+	/delete-property/ physical-memory-group-manager;
+	/delete-property/ operating-points;
+	operating-points-v2 = <&gpu_opp_table>;
+};
+
+&{/clocks@0/clk_pmctrl@0xFFF01000/clk_g3d} {
+	hisilicon,hw-vote-channel = "gpu-freq", "vote-src-1";
+};
+
+/ {
+	gpu_opp_table: opp-table-gpu {
+		compatible = "operating-points-v2";
+		opp-166000000 { opp-hz = /bits/ 64 <166000000>; opp-microvolt = <450000>; };
+		opp-185000000 { opp-hz = /bits/ 64 <185000000>; opp-microvolt = <550000>; };
+		opp-208000000 { opp-hz = /bits/ 64 <208000000>; opp-microvolt = <580000>; };
+		opp-230000000 { opp-hz = /bits/ 64 <230000000>; opp-microvolt = <580000>; };
+		opp-253000000 { opp-hz = /bits/ 64 <253000000>; opp-microvolt = <580000>; };
+		opp-277000000 { opp-hz = /bits/ 64 <277000000>; opp-microvolt = <580000>; };
+		opp-304000000 { opp-hz = /bits/ 64 <304000000>; opp-microvolt = <600000>; };
+		opp-332000000 { opp-hz = /bits/ 64 <332000000>; opp-microvolt = <600000>; };
+		opp-375000000 { opp-hz = /bits/ 64 <375000000>; opp-microvolt = <640000>; };
+		opp-418000000 { opp-hz = /bits/ 64 <418000000>; opp-microvolt = <640000>; };
+		opp-461000000 { opp-hz = /bits/ 64 <461000000>; opp-microvolt = <640000>; };
+		opp-509000000 { opp-hz = /bits/ 64 <509000000>; opp-microvolt = <680000>; };
+		opp-557000000 { opp-hz = /bits/ 64 <557000000>; opp-microvolt = <680000>; };
+		opp-600000000 { opp-hz = /bits/ 64 <600000000>; opp-microvolt = <700000>; };
+	};
+};
+
+&{/pctrl@fe02e000} {
+	compatible = "hisilicon,pctrl", "syscon";
+};
+
+
+/ {
+	kirin990_dp_phy: dp-phy {
+		compatible = "hisilicon,kirin990-dp-phy";
+		#phy-cells = <0>;
+	};
+};
+
+&{/drm_dp@1} {
+	/delete-property/ reg;
+	reg = <0x00 0xf8500000 0x00 0x80000>;
+	phys = <&{/usb_phy@f8480000}>;
+	clock-names = "apb", "aux";
+	clocks = <&{/clocks@0/mmc0_crgctrl@0xF8581000/aclk_dpctrl} &{/clocks@0/crgctrl@0xFFF05000/clk_dpctrl_16m}>;
+};

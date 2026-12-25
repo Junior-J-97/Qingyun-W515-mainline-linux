@@ -1,0 +1,515 @@
+From 4f04913572a36d7e29c8e45a55ffd8a008051ab2 Mon Sep 17 00:00:00 2001
+From: OC OvernightLab <oc-overnightlab@w515.local>
+Date: Fri, 25 Dec 2026 00:51:15 +0800
+Subject: [PATCH] drm/kirin990: Stage31 software scaler for logical modes on
+ fixed 1080p raster
+
+---
+ .../gpu/drm/hisilicon/kirin990/kirin990_dp.c  | 164 +++++++++++++++
+ .../gpu/drm/hisilicon/kirin990/kirin990_drv.c | 187 ++++++++++++++----
+ .../gpu/drm/hisilicon/kirin990/kirin990_drv.h |   4 +-
+ 3 files changed, 316 insertions(+), 39 deletions(-)
+
+diff --git a/drivers/gpu/drm/hisilicon/kirin990/kirin990_dp.c b/drivers/gpu/drm/hisilicon/kirin990/kirin990_dp.c
+index eb4bc480c..c031a2bd8 100644
+--- a/drivers/gpu/drm/hisilicon/kirin990/kirin990_dp.c
++++ b/drivers/gpu/drm/hisilicon/kirin990/kirin990_dp.c
+@@ -9,9 +9,169 @@
+ #include <drm/drm_bridge.h>
+ #include <drm/drm_bridge_connector.h>
+ #include <drm/drm_connector.h>
++#include <drm/drm_edid.h>
+ #include <drm/drm_encoder.h>
++#include <drm/drm_modes.h>
++#include <drm/drm_modeset_helper_vtables.h>
++#include <drm/drm_print.h>
+ 
+ static struct platform_device *kirin990_dp_pdev;
++static struct drm_encoder *kirin990_dp_encoder;
++
++/* Stage31 software scaler logical modes (hardware output stays 1080p@60). */
++struct kirin_dp_std_mode {
++	u16 hdisplay;
++	u16 vdisplay;
++	u16 hsync_start;
++	u16 hsync_end;
++	u16 htotal;
++	u16 vsync_start;
++	u16 vsync_end;
++	u16 vtotal;
++	u32 clock;
++	u32 flags;
++};
++
++static const struct kirin_dp_std_mode kirin_dp_std_modes[] = {
++	{
++		.hdisplay = 1920, .vdisplay = 1080,
++		.hsync_start = 2008, .hsync_end = 2052, .htotal = 2200,
++		.vsync_start = 1084, .vsync_end = 1089, .vtotal = 1125,
++		.clock = 148500,
++		.flags = DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC,
++	},
++	{
++		.hdisplay = 1600, .vdisplay = 900,
++		.hsync_start = 1624, .hsync_end = 1704, .htotal = 1800,
++		.vsync_start = 901, .vsync_end = 904, .vtotal = 1000,
++		.clock = 108000,
++		.flags = DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC,
++	},
++	{
++		.hdisplay = 1366, .vdisplay = 768,
++		.hsync_start = 1436, .hsync_end = 1579, .htotal = 1792,
++		.vsync_start = 771, .vsync_end = 778, .vtotal = 798,
++		.clock = 85500,
++		.flags = DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC,
++	},
++	{
++		.hdisplay = 1280, .vdisplay = 720,
++		.hsync_start = 1390, .hsync_end = 1430, .htotal = 1650,
++		.vsync_start = 725, .vsync_end = 730, .vtotal = 750,
++		.clock = 74250,
++		.flags = DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC,
++	},
++	{
++		.hdisplay = 1024, .vdisplay = 768,
++		.hsync_start = 1048, .hsync_end = 1184, .htotal = 1344,
++		.vsync_start = 771, .vsync_end = 777, .vtotal = 806,
++		.clock = 65000,
++		.flags = DRM_MODE_FLAG_NHSYNC | DRM_MODE_FLAG_NVSYNC,
++	},
++};
++
++static bool kirin_dp_mode_allowed(const struct drm_display_mode *mode)
++{
++	unsigned int i;
++
++	if (mode->flags & DRM_MODE_FLAG_INTERLACE)
++		return false;
++	for (i = 0; i < ARRAY_SIZE(kirin_dp_std_modes); i++) {
++		if (mode->hdisplay == kirin_dp_std_modes[i].hdisplay &&
++		    mode->vdisplay == kirin_dp_std_modes[i].vdisplay)
++			return true;
++	}
++	return false;
++}
++
++static int kirin_dp_connector_get_modes(struct drm_connector *connector)
++{
++	struct drm_device *dev = connector->dev;
++	struct drm_display_mode *mode, *existing;
++	struct drm_bridge *bridge;
++	const struct drm_edid *edid = NULL;
++	unsigned int i;
++	int count = 0;
++
++	drm_for_each_bridge_in_chain(kirin990_dp_encoder, bridge) {
++		if ((bridge->ops & DRM_BRIDGE_OP_EDID) && bridge->funcs->edid_read) {
++			edid = drm_bridge_edid_read(bridge, connector);
++			break;
++		}
++	}
++	if (drm_edid_valid(edid)) {
++		drm_edid_connector_update(connector, edid);
++		count = drm_edid_connector_add_modes(connector);
++	} else {
++		drm_edid_connector_update(connector, NULL);
++	}
++	drm_edid_free(edid);
++
++	if (count <= 0)
++		count = drm_add_modes_noedid(connector, 1920, 1080);
++
++	for (i = 0; i < ARRAY_SIZE(kirin_dp_std_modes); i++) {
++		const struct kirin_dp_std_mode *t = &kirin_dp_std_modes[i];
++		struct drm_display_mode tmpl = {
++			.clock = t->clock,
++			.hdisplay = t->hdisplay,
++			.hsync_start = t->hsync_start,
++			.hsync_end = t->hsync_end,
++			.htotal = t->htotal,
++			.vdisplay = t->vdisplay,
++			.vsync_start = t->vsync_start,
++			.vsync_end = t->vsync_end,
++			.vtotal = t->vtotal,
++			.flags = t->flags,
++			.type = DRM_MODE_TYPE_DRIVER,
++		};
++		bool duplicate = false;
++
++		list_for_each_entry(existing, &connector->probed_modes, head) {
++			if (drm_mode_match(existing, &tmpl, DRM_MODE_MATCH_TIMINGS)) {
++				duplicate = true;
++				break;
++			}
++		}
++		if (duplicate)
++			continue;
++		mode = drm_mode_duplicate(dev, &tmpl);
++		if (!mode)
++			continue;
++		drm_mode_set_name(mode);
++		mode->type |= DRM_MODE_TYPE_DRIVER;
++		if (t->hdisplay == 1920 && t->vdisplay == 1080)
++			mode->type |= DRM_MODE_TYPE_PREFERRED;
++		drm_mode_probed_add(connector, mode);
++		count++;
++	}
++	list_for_each_entry(existing, &connector->probed_modes, head) {
++		if (existing->hdisplay == 1920 && existing->vdisplay == 1080)
++			existing->type |= DRM_MODE_TYPE_PREFERRED;
++	}
++	drm_info(dev,
++		 "DP: Stage31 scaler modes advertised: 1920x1080, 1600x900, 1366x768, 1280x720, 1024x768 (hardware fixed 1920x1080@60)\n");
++	return count;
++}
++
++static enum drm_mode_status
++kirin_dp_connector_mode_valid(struct drm_connector *connector,
++			      const struct drm_display_mode *mode)
++{
++	return kirin_dp_mode_allowed(mode) ? MODE_OK : MODE_BAD;
++}
++
++static int kirin_dp_connector_atomic_check(struct drm_connector *connector,
++					   struct drm_atomic_state *state)
++{
++	return 0;
++}
++
++static const struct drm_connector_helper_funcs kirin_dp_connector_helper_funcs = {
++	.get_modes = kirin_dp_connector_get_modes,
++	.mode_valid = kirin_dp_connector_mode_valid,
++	.atomic_check = kirin_dp_connector_atomic_check,
++};
+ 
+ int kirin990_dp_bind(struct drm_encoder *encoder)
+ {
+@@ -48,11 +208,15 @@ int kirin990_dp_bind(struct drm_encoder *encoder)
+ 	if (IS_ERR(dp))
+ 		return PTR_ERR(dp);
+ 
++	kirin990_dp_encoder = encoder;
+ 	connector = drm_bridge_connector_init(encoder->dev,
+ 					      encoder);
+ 	if (IS_ERR(connector))
+ 		return PTR_ERR(connector);
+ 
++	drm_connector_helper_add(connector, &kirin_dp_connector_helper_funcs);
++	drm_info(connector->dev, "DP: Stage31 software scaler mode list installed\n");
++
+ 	return drm_connector_attach_encoder(connector, encoder);
+ }
+ EXPORT_SYMBOL_GPL(kirin990_dp_bind);
+diff --git a/drivers/gpu/drm/hisilicon/kirin990/kirin990_drv.c b/drivers/gpu/drm/hisilicon/kirin990/kirin990_drv.c
+index 39e2e57c8..42a60b492 100644
+--- a/drivers/gpu/drm/hisilicon/kirin990/kirin990_drv.c
++++ b/drivers/gpu/drm/hisilicon/kirin990/kirin990_drv.c
+@@ -556,6 +556,7 @@ static void kirin_rch_restore_fw(struct kirin_dss *k)
+ static int kirin_plane_atomic_check(struct drm_plane *plane,
+ 				    struct drm_atomic_state *state)
+ {
++	struct kirin_dss *k = to_kirin(plane->dev);
+ 	struct drm_plane_state *new = drm_atomic_get_new_plane_state(state, plane);
+ 	struct drm_crtc_state *crtc_state;
+ 	struct drm_framebuffer *fb = new->fb;
+@@ -575,12 +576,19 @@ static int kirin_plane_atomic_check(struct drm_plane *plane,
+ 	drm_dbg_kms(plane->dev, "AC plane: src=%dx%d crtc=%dx%d\n",
+ 		    (int)(new->src_w >> 16), (int)(new->src_h >> 16),
+ 		    crtc_state->mode.hdisplay, crtc_state->mode.vdisplay);
+-	/* the firmware layer is programmed for a full-screen source */
++	/*
++	 * Stage31: the logical CRTC mode is the source framebuffer size; the
++	 * DP pipeline keeps scanning the fixed 1920x1080 hardware frame, and
++	 * kirin_dp_blit() scales the source into it.  The full-screen source
++	 * still has to match the selected logical mode.
++	 */
+ 	if (new->src_x || new->src_y ||
+ 	    (new->src_w >> 16) != crtc_state->mode.hdisplay ||
+ 	    (new->src_h >> 16) != crtc_state->mode.vdisplay)
+ 		return -EINVAL;
+-	if (fb->pitches[0] % 16 || fb->offsets[0] % 16)
++	if (fb->pitches[0] % 4 || fb->offsets[0] % 4)
++		return -EINVAL;
++	if (!k->dp_pipe && (fb->pitches[0] % 16 || fb->offsets[0] % 16))
+ 		return -EINVAL;
+ 	if (!kirin_find_format(fb->format->format))
+ 		return -EINVAL;
+@@ -594,25 +602,41 @@ static int kirin_plane_atomic_check(struct drm_plane *plane,
+  * the hardware.
+  */
+ 
++static inline u32 kirin_swap_rb32(u32 v)
++{
++	return (v & 0xff00ff00u) | ((v & 0x00ff0000u) >> 16) |
++	       ((v & 0x000000ffu) << 16);
++}
++
++/*
++ * Stage31: pure software fixed-point scaler for logical modes smaller than the
++ * fixed hardware raster.  The hardware output stays 1920x1080@60 forever:
++ *  - 1920x1080 source: original fast memcpy/reverse path (Stage30-RC5);
++ *  - any other size: 16.16 fixed-point nearest-neighbour scaling into the
++ *    pinned 1920x1080 scanout buffer, with the same joint DFC/fb R/B rule.
++ */
+ static void kirin_dp_blit(struct kirin_dss *k, struct drm_framebuffer *fb,
+ 			  void *dst_wb)
+ {
+ 	struct drm_gem_dma_object *obj = drm_fb_dma_get_gem_obj(fb, 0);
+ 	dma_addr_t src_dma = obj ? obj->dma_addr + fb->offsets[0] : 0;
+ 	size_t src_size = (size_t)fb->height * fb->pitches[0];
+-	unsigned int h = min_t(unsigned int, fb->height, 1080);
+-	unsigned int w = min_t(unsigned int, fb->width, 1920);
+-	const unsigned int dst_pitch = 1920 * 4;
+-	const unsigned int cx = w / 2, cy = h / 2;
++	const unsigned int dst_w = 1920, dst_h = 1080;
++	const unsigned int dst_pitch = dst_w * 4;
++	const unsigned int dst_cx = dst_w / 2, dst_cy = dst_h / 2;
++	unsigned int src_w, src_h, cx, cy;
+ 	const u8 *src;
+ 	u8 *dst = dst_wb;
+ 	unsigned int x, y;
+ 	u32 dfc_reg, dfc_fmt, fb_fmt;
+-	bool dfc_is_bgr, fb_is_bgr, swap_rb;
++	bool dfc_is_bgr, fb_is_bgr, swap_rb, scaled;
+ 	void *map;
+ 
+-	if (!dst || !obj || !h || !w)
++	if (!dst || !obj || !fb->format || !fb->width || !fb->height)
+ 		return;
++	src_w = min_t(unsigned int, fb->width, dst_w);
++	src_h = min_t(unsigned int, fb->height, dst_h);
++	scaled = (src_w != dst_w || src_h != dst_h);
+ 	map = memremap(src_dma, src_size, MEMREMAP_WB);
+ 	if (!map)
+ 		return;
+@@ -625,63 +649,115 @@ static void kirin_dp_blit(struct kirin_dss *k, struct drm_framebuffer *fb,
+ 			       (unsigned long)src + src_size);
+ 
+ 	/*
+-	 * Stage30-RC5: combine the hardware DFC_FMT byte order and the source
+-	 * framebuffer pixel format.  DFC 0xc is treated as ABGR/XBGR order and
+-	 * 0xa as ARGB/XRGB order; KWin may allocate either AR24 or AB24.
+-	 * Only swap R/B bytes in the CPU copy when the two byte orders differ;
+-	 * no hardware register writes are added or changed here.
++	 * Stage30-RC5 colour rule preserved: DFC 0xc is treated as ABGR/XBGR
++	 * order and 0xa as ARGB/XRGB order; swap R/B only when the DFC byte
++	 * order differs from the source framebuffer format.
+ 	 */
+ 	dfc_reg = dss_rd(k, kirin_rch[k->ch].dma + DFC_BASE + DFC_DISP_FMT);
+ 	dfc_fmt = dfc_reg & GENMASK(5, 1);
+-	fb_fmt = fb->format ? fb->format->format : 0;
++	fb_fmt = fb->format->format;
+ 	dfc_is_bgr = (dfc_fmt == ((u32)DFC_FMT_ARGB8888 << 1)); /* 0xc */
+ 	fb_is_bgr = (fb_fmt == DRM_FORMAT_ABGR8888 ||
+ 		     fb_fmt == DRM_FORMAT_XBGR8888);
+ 	swap_rb = (dfc_is_bgr != fb_is_bgr);
+ 	if (!k->blit_dfc_logged || k->blit_dfc_last != dfc_fmt ||
+-	    k->blit_fb_last != fb_fmt) {
++	    k->blit_fb_last != fb_fmt || k->blit_src_w_last != src_w ||
++	    k->blit_src_h_last != src_h) {
+ 		k->blit_dfc_logged = true;
+ 		k->blit_dfc_last = dfc_fmt;
+ 		k->blit_fb_last = fb_fmt;
++		k->blit_src_w_last = src_w;
++		k->blit_src_h_last = src_h;
+ 		drm_info(&k->drm,
+-			 "DP: blit DFC_FMT ch%u dfc=%#x fb=%p4cc swap_rb=%s (dfc_bgr=%d fb_bgr=%d)\n",
++			 "DP: blit DFC_FMT ch%u dfc=%#x fb=%p4cc swap_rb=%s src=%ux%u dst=%ux%u scale=%s (dfc_bgr=%d fb_bgr=%d)\n",
+ 			 k->ch, dfc_fmt, &fb_fmt, swap_rb ? "ON" : "OFF",
++			 src_w, src_h, dst_w, dst_h,
++			 scaled ? "fixed-point" : "identity",
+ 			 dfc_is_bgr, fb_is_bgr);
+ 	}
+ 
+ 	mutex_lock(&k->blit_lock);
+-	if (swap_rb) {
+-		for (y = 0; y < h; y++) {
+-			const u32 *srow = (const u32 *)(src + y * fb->pitches[0]);
+-			u32 *drow = (u32 *)(dst + y * dst_pitch);
+-
+-			for (x = 0; x < w; x++) {
+-				u32 v = srow[x];
+-
+-				drow[x] = (v & 0xff00ff00u) |
+-					   ((v & 0x00ff0000u) >> 16) |
+-					   ((v & 0x000000ffu) << 16);
++	if (!scaled) {
++		if (swap_rb) {
++			for (y = 0; y < dst_h; y++) {
++				const u32 *srow = (const u32 *)(src + (size_t)y * fb->pitches[0]);
++				u32 *drow = (u32 *)(dst + (size_t)y * dst_pitch);
++
++				for (x = 0; x < dst_w; x++)
++					drow[x] = kirin_swap_rb32(srow[x]);
+ 			}
++		} else {
++			for (y = 0; y < dst_h; y++)
++				memcpy(dst + (size_t)y * dst_pitch,
++				       src + (size_t)y * fb->pitches[0], dst_w * 4);
+ 		}
+ 	} else {
+-		for (y = 0; y < h; y++)
+-			memcpy(dst + y * dst_pitch, src + y * fb->pitches[0], w * 4);
++		const u32 x_step = ((u32)src_w << 16) / dst_w;
++		const u32 y_step = ((u32)src_h << 16) / dst_h;
++		u32 y_acc = 0;
++
++		if (swap_rb) {
++			for (y = 0; y < dst_h; y++) {
++				u32 sy = y_acc >> 16;
++				const u32 *srow;
++				u32 *drow = (u32 *)(dst + (size_t)y * dst_pitch);
++				u32 x_acc = 0;
++
++				if (sy >= src_h)
++					sy = src_h - 1;
++				y_acc += y_step;
++				srow = (const u32 *)(src + (size_t)sy * fb->pitches[0]);
++				for (x = 0; x < dst_w; x++) {
++					u32 sx = x_acc >> 16;
++
++					if (sx >= src_w)
++						sx = src_w - 1;
++					x_acc += x_step;
++					drow[x] = kirin_swap_rb32(srow[sx]);
++				}
++			}
++		} else {
++			for (y = 0; y < dst_h; y++) {
++				u32 sy = y_acc >> 16;
++				const u32 *srow;
++				u32 *drow = (u32 *)(dst + (size_t)y * dst_pitch);
++				u32 x_acc = 0;
++
++				if (sy >= src_h)
++					sy = src_h - 1;
++				y_acc += y_step;
++				srow = (const u32 *)(src + (size_t)sy * fb->pitches[0]);
++				for (x = 0; x < dst_w; x++) {
++					u32 sx = x_acc >> 16;
++
++					if (sx >= src_w)
++						sx = src_w - 1;
++					x_acc += x_step;
++					drow[x] = srow[sx];
++				}
++			}
++		}
+ 	}
+ 	/* push the new frame out of the D-cache for the DSS DMA */
+ 	dcache_clean_poc((unsigned long)dst,
+-			 (unsigned long)dst + (size_t)h * dst_pitch);
++			 (unsigned long)dst + (size_t)dst_h * dst_pitch);
+ 	k->blit_count++;
+ 	k->last_src_dma = src_dma;
+-	k->last_src_px = *(const u32 *)(src + cy * fb->pitches[0] + cx * 4);
+-	k->last_dst_px = READ_ONCE(*(u32 *)(dst + cy * dst_pitch + cx * 4));
++	cx = src_w / 2;
++	cy = src_h / 2;
++	k->last_src_px = *(const u32 *)(src + (size_t)cy * fb->pitches[0] +
++					(size_t)cx * 4);
++	k->last_dst_px = READ_ONCE(*(u32 *)(dst + (size_t)dst_cy * dst_pitch +
++					    (size_t)dst_cx * 4));
+ 	k->last_dram_px = k->last_dst_px;
+ 	if (!k->blit_logged && (k->last_src_px || k->last_dst_px)) {
+ 		k->blit_logged = true;
+ 		drm_info(&k->drm,
+-			 "DP: first blit src %pad px %#x -> dst %#x dfc=%#x fb=%p4cc swap_rb=%s (blit %llu)\n",
++			 "DP: first blit src %pad px %#x -> dst %#x dfc=%#x fb=%p4cc swap_rb=%s src=%ux%u dst=%ux%u scale=%s (blit %llu)\n",
+ 			 &k->last_src_dma, k->last_src_px,
+ 			 k->last_dst_px, dfc_fmt, &fb_fmt,
+-			 swap_rb ? "on" : "off", k->blit_count);
++			 swap_rb ? "on" : "off", src_w, src_h, dst_w, dst_h,
++			 scaled ? "fixed-point" : "identity", k->blit_count);
+ 	}
+ 	mutex_unlock(&k->blit_lock);
+ 	memunmap(map);
+@@ -1266,6 +1342,26 @@ static void kirin_crtc_disable_vblank(struct drm_crtc *crtc)
+ 	kirin_irq_mask(k, LDI_INT_VSYNC, true);
+ }
+ 
++static bool kirin_scaler_mode_supported(const struct drm_display_mode *m)
++{
++	if (m->flags & DRM_MODE_FLAG_INTERLACE)
++		return false;
++	switch (m->hdisplay) {
++	case 1920:
++		return m->vdisplay == 1080;
++	case 1600:
++		return m->vdisplay == 900;
++	case 1366:
++		return m->vdisplay == 768;
++	case 1280:
++		return m->vdisplay == 720;
++	case 1024:
++		return m->vdisplay == 768;
++	default:
++		return false;
++	}
++}
++
+ static int kirin_crtc_atomic_check(struct drm_crtc *crtc,
+ 				   struct drm_atomic_state *state)
+ {
+@@ -1278,7 +1374,11 @@ static int kirin_crtc_atomic_check(struct drm_crtc *crtc,
+ 		    k->output_dp, cs->mode.hdisplay, cs->mode.vdisplay,
+ 		    k->fw_mode.hdisplay, k->fw_mode.vdisplay, cs->plane_mask);
+ 	if (k->output_dp) {
+-		if (cs->mode.hdisplay == 0 || cs->mode.vdisplay == 0)
++		/*
++		 * Stage31: allow only the logical modes scaled into the fixed
++		 * 1080p hardware raster; never reprogram MEDIA1_CRG/LDI/DBUF.
++		 */
++		if (!kirin_scaler_mode_supported(&cs->mode))
+ 			return -EINVAL;
+ 	} else if (!drm_mode_equal(&cs->mode, &k->fw_mode)) {
+ 		/* one mode: the panel's */
+@@ -1380,14 +1480,25 @@ static void kirin_crtc_atomic_enable(struct drm_crtc *crtc,
+ {
+ 	struct kirin_dss *k = to_kirin(crtc->dev);
+ 	const struct drm_display_mode *m = &crtc->state->adjusted_mode;
++	/*
++	 * Stage31: on the DP path the physical raster is always the firmware's
++	 * 1920x1080@60 timing.  Re-enabling after a logical mode change must
++	 * not feed the logical mode into kirin_pipe_on()/LDI/DBUF/CRG code.
++	 */
++	const struct drm_display_mode *hw_m = k->output_dp ? &k->fw_mode : m;
+ 	unsigned long flags;
+ 
+ 	if (!k->hw_on)
+-		kirin_pipe_on(k, m);
++		kirin_pipe_on(k, hw_m);
++
++	if (k->output_dp)
++		drm_info(&k->drm,
++			 "DP: Stage31 logical mode %dx%d -> fixed hardware " DRM_MODE_FMT "\n",
++			 m->hdisplay, m->vdisplay, DRM_MODE_ARG(&k->fw_mode));
+ 
+ 	spin_lock_irqsave(&k->irq_lock, flags);
+-	k->frame_ns = m->clock ? div_u64((u64)m->htotal * m->vtotal * USEC_PER_SEC,
+-					 m->clock) : 0;
++	k->frame_ns = hw_m->clock ? div_u64((u64)hw_m->htotal * hw_m->vtotal * USEC_PER_SEC,
++					    hw_m->clock) : 0;
+ 	k->vbl_est = 0;
+ 	spin_unlock_irqrestore(&k->irq_lock, flags);
+ 
+diff --git a/drivers/gpu/drm/hisilicon/kirin990/kirin990_drv.h b/drivers/gpu/drm/hisilicon/kirin990/kirin990_drv.h
+index bec496921..1607e5df0 100755
+--- a/drivers/gpu/drm/hisilicon/kirin990/kirin990_drv.h
++++ b/drivers/gpu/drm/hisilicon/kirin990/kirin990_drv.h
+@@ -157,9 +157,11 @@ struct kirin_dss {
+ 	u32 last_dst_px;
+ 	u32 last_dram_px;
+ 	bool blit_logged;
+-	/* Stage30-RC4/RC5: actual RCH2 DFC_FMT and source fb format seen by blitter */
++	/* Stage30-RC4/RC5 + Stage31: blitter format/source diagnostics */
+ 	u32 blit_dfc_last;
+ 	u32 blit_fb_last;
++	u32 blit_src_w_last;
++	u32 blit_src_h_last;
+ 	bool blit_dfc_logged;
+ 	spinlock_t pinned_lock;		/* protects pinned_fb */
+ 	struct drm_framebuffer *pinned_fb;
+-- 
+2.47.3
+

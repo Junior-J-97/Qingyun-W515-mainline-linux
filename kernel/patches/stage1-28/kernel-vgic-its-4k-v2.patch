@@ -1,0 +1,167 @@
+--- a/arch/arm64/kvm/vgic/vgic-its.c
++++ b/arch/arm64/kvm/vgic/vgic-its.c
+@@ -499,7 +499,7 @@
+ 	case GITS_PIDR2:
+ 		return GIC_PIDR2_ARCH_GICv3 | 0x0b;
+ 	case GITS_PIDR4:
+-		return 0x40;	/* This is a 64K software visible page */
++		return 0x00;	/* This is a 4K software visible page */
+ 	/* The following are the ID registers for (any) GIC. */
+ 	case GITS_CIDR0:
+ 		return 0x0d;
+@@ -891,6 +891,14 @@
+ 	return ret;
+ }
+ 
++static inline phys_addr_t vgic_its_baser_addr(u64 baser)
++{
++	if ((baser & GITS_BASER_PAGE_SIZE_MASK) == GITS_BASER_PAGE_SIZE_4K)
++		return baser & GENMASK_ULL(47, 12);
++
++	return GITS_BASER_ADDR_48_to_52(baser);
++}
++
+ /*
+  * Check whether an ID can be stored into the corresponding guest table.
+  * For a direct table this is pretty easy, but gets a bit nasty for
+@@ -901,9 +909,9 @@
+ static bool vgic_its_check_id(struct vgic_its *its, u64 baser, u32 id,
+ 			      gpa_t *eaddr)
+ {
+-	int l1_tbl_size = GITS_BASER_NR_PAGES(baser) * SZ_64K;
++	int l1_tbl_size = GITS_BASER_NR_PAGES(baser) * SZ_4K;
+ 	u64 indirect_ptr, type = GITS_BASER_TYPE(baser);
+-	phys_addr_t base = GITS_BASER_ADDR_48_to_52(baser);
++	phys_addr_t base = vgic_its_baser_addr(baser);
+ 	int esz = GITS_BASER_ENTRY_SIZE(baser);
+ 	int index;
+ 
+@@ -936,7 +944,7 @@
+ 	}
+ 
+ 	/* calculate and check the index into the 1st level */
+-	index = id / (SZ_64K / esz);
++	index = id / (SZ_4K / esz);
+ 	if (index >= (l1_tbl_size / sizeof(u64)))
+ 		return false;
+ 
+@@ -953,10 +961,10 @@
+ 		return false;
+ 
+ 	/* Mask the guest physical address and calculate the frame number. */
+-	indirect_ptr &= GENMASK_ULL(51, 16);
++	indirect_ptr &= GENMASK_ULL(51, 12);
+ 
+ 	/* Find the address of the actual entry */
+-	index = id % (SZ_64K / esz);
++	index = id % (SZ_4K / esz);
+ 	indirect_ptr += index * esz;
+ 
+ 	if (eaddr)
+@@ -1504,8 +1512,8 @@
+ 				  GITS_BASER_OUTER_CACHEABILITY_SHIFT,
+ 				  vgic_sanitise_outer_cacheability);
+ 
+-	/* We support only one (ITS) page size: 64K */
+-	reg = (reg & ~GITS_BASER_PAGE_SIZE_MASK) | GITS_BASER_PAGE_SIZE_64K;
++	/* Draft: advertise 4K ITS table pages for Windows ARM64 HAL */
++	reg = (reg & ~GITS_BASER_PAGE_SIZE_MASK) | GITS_BASER_PAGE_SIZE_4K;
+ 
+ 	return reg;
+ }
+@@ -1522,9 +1530,6 @@
+ 				  GITS_CBASER_OUTER_CACHEABILITY_SHIFT,
+ 				  vgic_sanitise_outer_cacheability);
+ 
+-	/* Sanitise the physical address to be 64k aligned. */
+-	reg &= ~GENMASK_ULL(15, 12);
+-
+ 	return reg;
+ }
+ 
+@@ -1882,7 +1887,7 @@
+ 	(GIC_BASER_CACHEABILITY(GITS_BASER, INNER, RaWb)		| \
+ 	 GIC_BASER_CACHEABILITY(GITS_BASER, OUTER, SameAsInner)		| \
+ 	 GIC_BASER_SHAREABILITY(GITS_BASER, InnerShareable)		| \
+-	 GITS_BASER_PAGE_SIZE_64K)
++	 GITS_BASER_PAGE_SIZE_4K)
+ 
+ #define INITIAL_PROPBASER_VALUE						  \
+ 	(GIC_BASER_CACHEABILITY(GICR_PROPBASER, INNER, RaWb)		| \
+@@ -2463,7 +2468,7 @@
+ 			 void *opaque)
+ {
+ 	const struct vgic_its_abi *abi = vgic_its_get_abi(its);
+-	int l2_start_id = id * (SZ_64K / abi->dte_esz);
++	int l2_start_id = id * (SZ_4K / abi->dte_esz);
+ 	u64 entry = *(u64 *)addr;
+ 	int dte_esz = abi->dte_esz;
+ 	gpa_t gpa;
+@@ -2476,7 +2481,7 @@
+ 
+ 	gpa = entry & KVM_ITS_L1E_ADDR_MASK;
+ 
+-	ret = scan_its_table(its, gpa, SZ_64K, dte_esz,
++	ret = scan_its_table(its, gpa, SZ_4K, dte_esz,
+ 			     l2_start_id, vgic_its_restore_dte, NULL);
+ 
+ 	return ret;
+@@ -2491,13 +2496,13 @@
+ 	const struct vgic_its_abi *abi = vgic_its_get_abi(its);
+ 	u64 baser = its->baser_device_table;
+ 	int l1_esz, ret;
+-	int l1_tbl_size = GITS_BASER_NR_PAGES(baser) * SZ_64K;
++	int l1_tbl_size = GITS_BASER_NR_PAGES(baser) * SZ_4K;
+ 	gpa_t l1_gpa;
+ 
+ 	if (!(baser & GITS_BASER_VALID))
+ 		return 0;
+ 
+-	l1_gpa = GITS_BASER_ADDR_48_to_52(baser);
++	l1_gpa = vgic_its_baser_addr(baser);
+ 
+ 	if (baser & GITS_BASER_INDIRECT) {
+ 		l1_esz = GITS_LVL1_ENTRY_SIZE;
+@@ -2582,7 +2587,7 @@
+ {
+ 	const struct vgic_its_abi *abi = vgic_its_get_abi(its);
+ 	u64 baser = its->baser_coll_table;
+-	gpa_t gpa = GITS_BASER_ADDR_48_to_52(baser);
++	gpa_t gpa = vgic_its_baser_addr(baser);
+ 	struct its_collection *collection;
+ 	size_t max_size, filled = 0;
+ 	int ret, cte_esz = abi->cte_esz;
+@@ -2590,7 +2595,7 @@
+ 	if (!(baser & GITS_BASER_VALID))
+ 		return 0;
+ 
+-	max_size = GITS_BASER_NR_PAGES(baser) * SZ_64K;
++	max_size = GITS_BASER_NR_PAGES(baser) * SZ_4K;
+ 
+ 	list_for_each_entry(collection, &its->collection_list, coll_list) {
+ 		ret = vgic_its_save_cte(its, collection, gpa);
+@@ -2627,9 +2632,9 @@
+ 	if (!(baser & GITS_BASER_VALID))
+ 		return 0;
+ 
+-	gpa = GITS_BASER_ADDR_48_to_52(baser);
++	gpa = vgic_its_baser_addr(baser);
+ 
+-	max_size = GITS_BASER_NR_PAGES(baser) * SZ_64K;
++	max_size = GITS_BASER_NR_PAGES(baser) * SZ_4K;
+ 
+ 	while (read < max_size) {
+ 		ret = vgic_its_restore_cte(its, gpa);
+--- a/arch/arm64/kvm/vgic/vgic.h
++++ b/arch/arm64/kvm/vgic/vgic.h
+@@ -102,8 +102,8 @@
+ #define KVM_ITS_DTE_ITTADDR_MASK	GENMASK_ULL(48, 5)
+ #define KVM_ITS_DTE_SIZE_MASK		GENMASK_ULL(4, 0)
+ #define KVM_ITS_L1E_VALID_MASK		BIT_ULL(63)
+-/* we only support 64 kB translation table page size */
+-#define KVM_ITS_L1E_ADDR_MASK		GENMASK_ULL(51, 16)
++/* we only support 4 kB translation table page size */
++#define KVM_ITS_L1E_ADDR_MASK		GENMASK_ULL(51, 12)
+ 
+ #define KVM_VGIC_V3_RDIST_INDEX_MASK	GENMASK_ULL(11, 0)
+ #define KVM_VGIC_V3_RDIST_FLAGS_MASK	GENMASK_ULL(15, 12)

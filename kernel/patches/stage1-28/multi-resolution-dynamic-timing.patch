@@ -1,0 +1,199 @@
+--- a/drivers/gpu/drm/hisilicon/kirin990/kirin990_dss_regs.h
++++ b/drivers/gpu/drm/hisilicon/kirin990/kirin990_dss_regs.h
+@@ -307,6 +307,8 @@
+ #define DP_LDI_VFP_VBP			0x00c	/* VFP | VBP << 16	*/
+ #define DP_LDI_VSW			0x010	/* VSYNC - 1		*/
+ #define DP_LDI_VACT			0x014	/* VACT - 1		*/
++#define DP_LDI_WM0			0x11c	/* 4.19 1080p reference: 0x12c */
++#define DP_LDI_WM1			0x120	/* 4.19 1080p reference: 0x109 */
+ #define DP_LDI_CTRL			0x024
+ #define   DP_LDI_EN			BIT(0)
+ #define DP_LDI_INTS			0x248
+--- a/drivers/gpu/drm/hisilicon/kirin990/kirin990_drv.h
++++ b/drivers/gpu/drm/hisilicon/kirin990/kirin990_drv.h
+@@ -104,6 +104,7 @@
+ 	struct drm_connector connector;
+ 
+ 	struct drm_display_mode fw_mode;
++	struct drm_display_mode cur_mode;
+ 	unsigned int ch;		/* read channel feeding OV0 */
+ 	unsigned int layer;		/* OV0 layer used by that channel */
+ 	bool smmu_translate;		/* firmware used the DSS SMMU for this channel */
+@@ -268,5 +269,6 @@
+ void kirin_dss_hw_init(struct kirin_dss *k, const struct drm_display_mode *mode);
+ void kirin_primary_program(struct kirin_dss *k, dma_addr_t addr, u32 pitch,
+ 			   const struct kirin_format *fmt);
++void kirin_dss_set_mode(struct kirin_dss *k, const struct drm_display_mode *mode);
+ 
+ #endif /* __KIRIN990_DRV_H__ */
+--- a/drivers/gpu/drm/hisilicon/kirin990/kirin990_drv.c
++++ b/drivers/gpu/drm/hisilicon/kirin990/kirin990_drv.c
+@@ -1331,8 +1331,13 @@
+ 	const struct drm_display_mode *m = &crtc->state->adjusted_mode;
+ 	unsigned long flags;
+ 
+-	if (!k->hw_on)
++	if (!k->hw_on) {
+ 		kirin_pipe_on(k, m);
++	} else {
++		mutex_lock(&k->hw_lock);
++		kirin_dss_set_mode(k, m);
++		mutex_unlock(&k->hw_lock);
++	}
+ 
+ 	spin_lock_irqsave(&k->irq_lock, flags);
+ 	k->frame_ns = m->clock ? div_u64((u64)m->htotal * m->vtotal * USEC_PER_SEC,
+@@ -1475,6 +1480,15 @@
+ 	struct kirin_dss *k = to_kirin(crtc->dev);
+ 	struct drm_pending_vblank_event *event = crtc->state->event;
+ 	bool hw_on = k->hw_on;
++
++	if (hw_on && k->dp_pipe &&
++	    drm_atomic_crtc_needs_modeset(crtc->state)) {
++		const struct drm_display_mode *m = &crtc->state->adjusted_mode;
++
++		mutex_lock(&k->hw_lock);
++		kirin_dss_set_mode(k, m);
++		mutex_unlock(&k->hw_lock);
++	}
+ 
+ 	if (hw_on) {
+ 		if (!k->dp_pipe)
+--- a/drivers/gpu/drm/hisilicon/kirin990/kirin990_power.c
++++ b/drivers/gpu/drm/hisilicon/kirin990/kirin990_power.c
+@@ -8,6 +8,8 @@
+ #include <linux/clk.h>
+ #include <linux/delay.h>
+ #include <linux/iopoll.h>
++#include <linux/math.h>
++#include <linux/module.h>
+ #include <linux/platform_device.h>
+ #include <linux/regulator/consumer.h>
+ 
+@@ -21,6 +23,11 @@
+ #define DSS_MMBUF_RATE		208000000UL
+ #define DSS_OFF_RATE		104000000UL
+ #define DPHY_REF_RATE		19200000UL
++
++/* Draft: keep clock changes opt-in until the 4.19 EDC0/DP LDI ratio is verified. */
++static bool dp_dynamic_clk;
++module_param(dp_dynamic_clk, bool, 0644);
++MODULE_PARM_DESC(dp_dynamic_clk, "reprogram clk_edc0 on DP mode changes (draft default: off)");
+ 
+ /* enabled in this order (vendor dpe_common_clk_enable, dpe_inner_clk_enable) */
+ static const char * const kirin_core_clk_names[] = {
+@@ -294,6 +301,45 @@
+ 	{ DSS_PIPE_SW_DSI0 + 0x100 + PIPE_SW_CLK_SEL, 0 },	/* WB */
+ };
+ 
++
++/*
++ * Draft: 4.19 reference at 1920x1080 has DP_LDI0+0x11c=0x12c (300) and
++ * +0x120=0x109 (265).  Scale with hdisplay as a first cut; this formula must
++ * be checked against the vendor set_reg_for_dp_ldi() disassembly on 720p.
++ */
++static void kirin_dp_ldi_watermarks(const struct drm_display_mode *m,
++				    u32 *wm0, u32 *wm1)
++{
++	*wm0 = max_t(u32, 1, DIV_ROUND_CLOSEST(300u * m->hdisplay, 1920u));
++	*wm1 = max_t(u32, 1, DIV_ROUND_CLOSEST(265u * m->hdisplay, 1920u));
++}
++
++/*
++ * Draft helper: clk_edc0 is the MEDIA1_CRG EDC0 output (currently 553333334
++ * Hz left by UEFI).  The dual-pixel DP path may need a different divider on
++ * mode change; the factor below is deliberately guarded by dp_dynamic_clk.
++ */
++static void kirin_dp_set_pixel_clock(struct kirin_dss *k,
++				     const struct drm_display_mode *m)
++{
++	unsigned long target, got;
++	int ret;
++
++	if (!k->pri_clk)
++		return;
++	target = max_t(unsigned long, DSS_CORE_RATE,
++		       (unsigned long)m->clock * 1000UL * 2UL);
++	ret = clk_set_rate(k->pri_clk, target);
++	got = clk_get_rate(k->pri_clk);
++	if (ret)
++		drm_warn(&k->drm, "clk_edc0 set_rate(%lu) failed: %d (now %lu)\n",
++			 target, ret, got);
++	else
++		drm_info(&k->drm, "clk_edc0 %lu -> %lu for %dx%d@%d\n",
++			 k->pri_rate, got, m->hdisplay, m->vdisplay, m->vrefresh);
++	k->pri_rate = got;
++}
++
+ /* vendor init_dbuf(): one SRAM, thresholds as fractions of its depth */
+ static void kirin_init_dbuf(struct kirin_dss *k, const struct drm_display_mode *m)
+ {
+@@ -318,6 +364,22 @@
+ 	dss_rmw(k, DSS_DISP_GLB + DSS_DFS_OK_MASK, BIT(0), 0);
+ }
+ 
++void kirin_dss_set_mode(struct kirin_dss *k, const struct drm_display_mode *mode)
++{
++	if (!mode || !mode->hdisplay || !mode->vdisplay)
++		return;
++	k->cur_mode = *mode;
++	if (!k->dp_pipe)
++		return;
++	if (dp_dynamic_clk)
++		kirin_dp_set_pixel_clock(k, mode);
++	if (k->hw_on) {
++		kirin_init_dbuf(k, mode);
++		kirin_dp_ldi_program(k, mode);
++		kirin_dp_ldi_enable(k);
++	}
++}
++
+ /* vendor init_acm() + init_igm_gmp_xcc_gm(): colour processing of both DPPs bypassed */
+ static void kirin_init_dpp_bypass(struct kirin_dss *k)
+ {
+@@ -380,6 +442,7 @@
+ 	u32 size = ((m->vdisplay - 1) << 16) | (m->hdisplay - 1);
+ 	unsigned int i;
+ 
++	k->cur_mode = *m;
+ 	for (i = 0; i < ARRAY_SIZE(kirin_clk_gating); i++)
+ 		dss_wr(k, kirin_clk_gating[i].off, kirin_clk_gating[i].val);
+ 
+@@ -502,7 +565,8 @@
+ void kirin_primary_program(struct kirin_dss *k, dma_addr_t addr, u32 pitch,
+ 			   const struct kirin_format *fmt)
+ {
+-	const struct drm_display_mode *m = &k->fw_mode;
++	const struct drm_display_mode *m = k->cur_mode.hdisplay ?
++		&k->cur_mode : &k->fw_mode;
+ 
+ 	k->ch = k->dp_pipe ? KIRIN_DP_RCH : KIRIN_PRIMARY_RCH;
+ 	k->layer = 0;
+@@ -530,8 +594,7 @@
+ 		{ 0x064, 0x00000001 }, { 0x074, 0x3ff00000 },
+ 		{ 0x078, 0x000ffc00 }, { 0x07c, 0x000003ff },
+ 		{ 0x084, 0x00000003 }, { 0x088, 0x00000003 },
+-		{ 0x09c, 0x00000001 }, { 0x11c, 0x0000012c },
+-		{ 0x120, 0x00000109 }, { 0x12c, 0x00000006 },
++		{ 0x09c, 0x00000001 }, { 0x12c, 0x00000006 },
+ 	};
+ 	u32 hfp = m->hsync_start - m->hdisplay;
+ 	u32 hbp = m->htotal - m->hsync_end;
+@@ -539,6 +602,7 @@
+ 	u32 vfp = m->vsync_start - m->vdisplay;
+ 	u32 vbp = m->vtotal - m->vsync_end;
+ 	u32 vsw = m->vsync_end - m->vsync_start;
++	u32 wm0, wm1;
+ 	unsigned int i;
+ 
+ 	dss_wr(k, DSS_DP_LDI0 + DP_LDI_HFP_HBP, (hbp << 16) | hfp);
+@@ -550,6 +614,9 @@
+ 	dss_wr(k, DSS_DP_LDI0 + 0x050, vfp);
+ 	for (i = 0; i < ARRAY_SIZE(misc); i++)
+ 		dss_wr(k, DSS_DP_LDI0 + misc[i].off, misc[i].val);
++	kirin_dp_ldi_watermarks(m, &wm0, &wm1);
++	dss_wr(k, DSS_DP_LDI0 + DP_LDI_WM0, wm0);
++	dss_wr(k, DSS_DP_LDI0 + DP_LDI_WM1, wm1);
+ 	/* started together with the first frame (kirin_crtc_atomic_flush) */
+ 	dss_wr(k, DSS_DP_LDI0 + DP_LDI_CTRL, 0);
+ }

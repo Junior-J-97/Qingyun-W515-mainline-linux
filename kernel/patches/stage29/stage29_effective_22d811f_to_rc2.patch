@@ -1,0 +1,3192 @@
+diff --git a/drivers/gpu/drm/hisilicon/kirin990/kirin990_dp.c b/drivers/gpu/drm/hisilicon/kirin990/kirin990_dp.c
+index eb4bc480c..02989fbb3 100644
+--- a/drivers/gpu/drm/hisilicon/kirin990/kirin990_dp.c
++++ b/drivers/gpu/drm/hisilicon/kirin990/kirin990_dp.c
+@@ -11,6 +11,8 @@
+ #include <drm/drm_connector.h>
+ #include <drm/drm_encoder.h>
+ 
++#include "kirin990_drv.h"
++
+ static struct platform_device *kirin990_dp_pdev;
+ 
+ int kirin990_dp_bind(struct drm_encoder *encoder)
+diff --git a/drivers/gpu/drm/hisilicon/kirin990/kirin990_drv.c b/drivers/gpu/drm/hisilicon/kirin990/kirin990_drv.c
+index 59d326b9c..e3254c026 100644
+--- a/drivers/gpu/drm/hisilicon/kirin990/kirin990_drv.c
++++ b/drivers/gpu/drm/hisilicon/kirin990/kirin990_drv.c
+@@ -498,6 +498,27 @@ void kirin_mutex_unlock(struct kirin_dss *k)
+ 	dss_wr(k, k->mctl + MCTL_CTL_MUTEX, 0);
+ }
+ 
++/*
++ * Stage29 rc2: read-only DFC format diagnostic.
++ *
++ * DFC_DISP_FMT writes did not latch on an inactive channel in the RC1 boot,
++ * and the write-enable / shadow-reload (CMD_RELOAD / FLUSH) sequence for this
++ * register is not documented.  Preserve the baseline hardware write behavior
++ * exactly and only observe the register readback here.
++ */
++static void kirin_dfc_diag_readback(struct kirin_dss *k, unsigned int ch,
++				    const struct kirin_format *fmt)
++{
++	const struct kirin_rch *r = &kirin_rch[ch];
++	u32 want = (u32)fmt->dfc_fmt << 1;
++	u32 got = dss_rd(k, r->dma + DFC_BASE + DFC_DISP_FMT);
++
++	if ((got & GENMASK(5, 1)) != (want & GENMASK(5, 1)))
++		drm_warn(&k->drm,
++			 "DP: DFC format readback ch%u want %#x got %#x (read-only diag)\n",
++			 ch, want, got);
++}
++
+ /*
+  * Point the firmware's read channel at a new buffer. Everything else about the
+  * channel (size, AIF/MIF, DMA buffer, OV layer) stays as UEFI set it up, as the
+@@ -525,6 +546,7 @@ static void kirin_rch_update(struct kirin_dss *k, dma_addr_t addr, u32 pitch,
+ 	dss_wr(k, r->dma + DMA_DATA_ADDR0, lower_32_bits(addr));
+ 	dss_wr(k, r->dma + DMA_STRIDE0, pitch / 16);
+ 	dss_rmw(k, r->dma + DFC_BASE + DFC_DISP_FMT, GENMASK(5, 1), fmt->dfc_fmt << 1);
++	kirin_dfc_diag_readback(k, k->ch, fmt);
+ 	dss_wr(k, DSS_MCTL_SYS + MCTL_RCH_FLUSH_EN(k->ch), 1);
+ }
+ 
+@@ -805,6 +827,7 @@ static void kirin_dp_scan_setup(struct kirin_dss *k,
+ 	dss_wr(k, r->dma + DMA_STRIDE0, 1920 * 4 / 16);
+ 	dss_rmw(k, r->dma + DFC_BASE + DFC_DISP_FMT, GENMASK(5, 1),
+ 		fmt->dfc_fmt << 1);
++	kirin_dfc_diag_readback(k, k->ch, fmt);
+ 	dss_wr(k, DSS_MCTL_SYS + MCTL_RCH_FLUSH_EN(k->ch), 1);
+ 	dss_wr(k, k->mctl + MCTL_CTL_MUTEX, 0);
+ 
+@@ -882,6 +905,7 @@ static bool kirin_dp_dbuf_setup(struct kirin_dss *k,
+ 	       ((1920 - 1) << 16) | (1080 - 1));
+ 	dss_wr(k, r->dma + DFC_BASE + DFC_PIX_IN_NUM, 0);
+ 	dss_wr(k, r->dma + DFC_BASE + DFC_DISP_FMT, fmt->dfc_fmt << 1);
++	kirin_dfc_diag_readback(k, ch, fmt);
+ 	dss_wr(k, r->dma + DFC_BASE + DFC_CLIP_CTL_HRZ, 0);
+ 	dss_wr(k, r->dma + DFC_BASE + DFC_CLIP_CTL_VRZ, 0);
+ 	dss_wr(k, r->dma + DFC_BASE + DFC_CTL_CLIP_EN, 1);
+@@ -907,6 +931,21 @@ static bool kirin_dp_dbuf_setup(struct kirin_dss *k,
+ 			ch, rd_addr, lower_32_bits(dma), rd_ctl, rd_oen, oen,
+ 			rd_sel, sel, dss_rd(k, r->dma + DMA_CH_CLK_SEL),
+ 			dss_rd(k, r->dma + DMA_FBCD_CTRL_GATE));
++		/* Stage29: capture MIF/clock/DMA state around the failed RCH3 setup */
++		drm_err(&k->drm,
++			"DP: RCH%u diag: MIF_EN=%#x CH%u_CTRL0=%#x CH%u_CTRL0=%#x CH%u_CTRL1=%#x CMD_RELOAD=%#x GLB_CLK=%#x CORE_CLK=%#x CH_CLK=%#x FBCD=%#x DMA_CTRL=%#x DFC_FMT=%#x\n",
++			ch,
++			dss_rd(k, DSS_MIF + MIF_ENABLE),
++			k->ch, dss_rd(k, DSS_MIF + MIF_CH(k->ch) + MIF_CTRL0),
++			ch, dss_rd(k, DSS_MIF + MIF_CH(ch) + MIF_CTRL0),
++			ch, dss_rd(k, DSS_MIF + MIF_CH(ch) + MIF_CTRL1),
++			dss_rd(k, DSS_MIF + MIF_CMD_RELOAD),
++			dss_rd(k, DSS_GLB + GLB_MODULE_CLK_SEL),
++			dss_rd(k, DSS_DISP_GLB + MODULE_CORE_CLK_SEL),
++			dss_rd(k, r->dma + DMA_CH_CLK_SEL),
++			dss_rd(k, r->dma + DMA_FBCD_CTRL_GATE),
++			dss_rd(k, r->dma + DMA_CTRL),
++			dss_rd(k, r->dma + DFC_BASE + DFC_DISP_FMT));
+ 		dss_wr(k, k->mctl + MCTL_CTL_MUTEX, 1);
+ 		dss_wr(k, DSS_MCTL_SYS + MCTL_RCH_OV_OEN(ch), 0);
+ 		dss_rmw(k, r->dma + DMA_CH_CTL, CH_CTL_EN, 0);
+@@ -951,6 +990,15 @@ static void kirin_plane_atomic_update(struct drm_plane *plane,
+ 		spin_unlock_irqrestore(&k->pinned_lock, flags);
+ 		if (old)
+ 			drm_framebuffer_put(old);
++		if (fb->format && k->pinned_fourcc != fb->format->format) {
++			bool was_pinned = k->pinned_fourcc != 0;
++
++			k->pinned_fourcc = fb->format->format;
++			if (was_pinned)
++				drm_info(&k->drm,
++					 "DP: primary fb format now %#x (read-only diag, no DFC write)\n",
++					 k->pinned_fourcc);
++		}
+ 		if (!k->blit_task)
+ 			schedule_delayed_work(&k->blit_work, kirin_blit_delay());
+ 		return;
+@@ -1066,6 +1114,7 @@ void kirin_layer_program(struct kirin_dss *k, unsigned int ch, unsigned int laye
+ 	dss_wr(k, r->dma + DFC_BASE + DFC_DISP_SIZE, ((ax1 - ax0 - 1) << 16) | (h - 1));
+ 	dss_wr(k, r->dma + DFC_BASE + DFC_PIX_IN_NUM, 0);
+ 	dss_wr(k, r->dma + DFC_BASE + DFC_DISP_FMT, fmt->dfc_fmt << 1);
++	kirin_dfc_diag_readback(k, ch, fmt);
+ 	dss_wr(k, r->dma + DFC_BASE + DFC_CLIP_CTL_HRZ, (clip_l << 16) | clip_r);
+ 	dss_wr(k, r->dma + DFC_BASE + DFC_CLIP_CTL_VRZ, 0);
+ 	dss_wr(k, r->dma + DFC_BASE + DFC_CTL_CLIP_EN, 1);
+@@ -1331,8 +1380,13 @@ static void kirin_crtc_atomic_enable(struct drm_crtc *crtc,
+ 	const struct drm_display_mode *m = &crtc->state->adjusted_mode;
+ 	unsigned long flags;
+ 
+-	if (!k->hw_on)
++	if (!k->hw_on) {
+ 		kirin_pipe_on(k, m);
++	} else {
++		mutex_lock(&k->hw_lock);
++		kirin_dss_set_mode(k, m);
++		mutex_unlock(&k->hw_lock);
++	}
+ 
+ 	spin_lock_irqsave(&k->irq_lock, flags);
+ 	k->frame_ns = m->clock ? div_u64((u64)m->htotal * m->vtotal * USEC_PER_SEC,
+@@ -1476,6 +1530,15 @@ static void kirin_crtc_atomic_flush(struct drm_crtc *crtc,
+ 	struct drm_pending_vblank_event *event = crtc->state->event;
+ 	bool hw_on = k->hw_on;
+ 
++	if (hw_on && k->dp_pipe &&
++	    drm_atomic_crtc_needs_modeset(crtc->state)) {
++		const struct drm_display_mode *m = &crtc->state->adjusted_mode;
++
++		mutex_lock(&k->hw_lock);
++		kirin_dss_set_mode(k, m);
++		mutex_unlock(&k->hw_lock);
++	}
++
+ 	if (hw_on) {
+ 		if (!k->dp_pipe)
+ 			kirin_mutex_unlock(k);
+diff --git a/drivers/gpu/drm/hisilicon/kirin990/kirin990_drv.c.orig b/drivers/gpu/drm/hisilicon/kirin990/kirin990_drv.c.orig
+new file mode 100644
+index 000000000..9ec6f9add
+--- /dev/null
++++ b/drivers/gpu/drm/hisilicon/kirin990/kirin990_drv.c.orig
+@@ -0,0 +1,2573 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * HiSilicon Kirin 990 display subsystem (DSS v510) DRM driver.
++ *
++ * The DSS feeds the internal eDP panel through MIPI DSI0 and a TI SN65DSI86
++ * DSI-to-eDP bridge. UEFI brings the whole pipeline up (power, clocks, DSI
++ * link, bridge, panel, backlight) and scans out its GOP framebuffer through
++ * one read channel of overlay OV0. This driver takes that running pipeline
++ * over at probe: it reads the mode back from the DSI/LDI registers and
++ * re-points the read channel at DRM framebuffers.
++ *
++ * Disabling the CRTC (DPMS off, suspend) powers the whole chain down the way
++ * the vendor kernel does: backlight, eDP stream, DSI link and D-PHY, bridge
++ * and panel supplies, then the DSS clocks and power domains. Enabling it
++ * again sets everything up from reset (kirin990_power.c, kirin990_dsi.c,
++ * kirin990_edp.c).
++ *
++ * The DRM driver name is "kirin" so that Mesa's kmsro pairs it with Panfrost.
++ */
++
++#include <linux/aperture.h>
++#include <linux/atomic.h>
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/dma-mapping.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/kthread.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/pm.h>
++#include <linux/sched.h>
++#include <linux/soc/hisilicon/l410-perf.h>
++#include <linux/wait.h>
++
++#include <asm/cacheflush.h>
++
++#include <drm/clients/drm_client_setup.h>
++#include <drm/drm_atomic.h>
++#include <drm/drm_atomic_helper.h>
++#include <drm/drm_blend.h>
++#include <drm/drm_crtc.h>
++#include <drm/drm_debugfs.h>
++#include <drm/drm_drv.h>
++#include <drm/drm_edid.h>
++#include <drm/drm_fb_dma_helper.h>
++#include <drm/drm_fbdev_dma.h>
++#include <drm/drm_fourcc.h>
++#include <drm/drm_framebuffer.h>
++#include <drm/drm_gem_dma_helper.h>
++#include <drm/drm_gem_framebuffer_helper.h>
++#include <drm/drm_modeset_helper.h>
++#include <drm/drm_modeset_helper_vtables.h>
++#include <drm/drm_prime.h>
++#include <drm/drm_print.h>
++#include <drm/drm_probe_helper.h>
++#include <drm/drm_vblank.h>
++
++#include "kirin990_drv.h"
++
++/*
++ * Read channels, indexed by the MCTL channel number. Only channels without a
++ * scaler are listed as candidates for the primary plane.
++ */
++const struct kirin_rch kirin_rch[KIRIN_NUM_RCH] = {
++	[0] = { 0x52000, 0, 4 },
++	[1] = { 0x53000, 4, 1 },
++	[2] = { 0x20000, 5, 4 },	/* VG0: scaler + ARSR */
++	[3] = { 0x38000, 9, 4 },	/* G0: scaler */
++	[4] = { 0x28000, 13, 4 },	/* VG1: scaler */
++	[5] = { 0x40000, 17, 4 },	/* G1: scaler */
++	[6] = { 0x50000, 21, 1 },
++	[7] = { 0x51000, 22, 1 },
++};
++
++static const struct kirin_format kirin_formats[] = {
++	/* (6,5) = the pair that rendered the 2o-21 colour bands without the
++	 * R/B swap; (5,6) turned the penguins' feet blue. */
++	{ DRM_FORMAT_XRGB8888, DMA_FMT_XRGB8888, DFC_FMT_XRGB8888, false },
++	{ DRM_FORMAT_ARGB8888, DMA_FMT_ARGB8888, DFC_FMT_ARGB8888, true },
++	{ DRM_FORMAT_XBGR8888, DMA_FMT_XRGB8888, DFC_FMT_XRGB8888, false },
++	{ DRM_FORMAT_ABGR8888, DMA_FMT_ARGB8888, DFC_FMT_ARGB8888, true },
++	/*
++	 * 16 bpp needs the DMA window (16-byte units) and DFC_PIX_IN_NUM
++	 * reprogrammed as well; not done by the firmware takeover path.
++	 */
++};
++
++static const u64 kirin_modifiers[] = {
++	DRM_FORMAT_MOD_LINEAR,
++	DRM_FORMAT_MOD_INVALID,
++};
++
++/* nonblocking commits are handed to the SCHED_FIFO worker in this state */
++struct kirin_atomic_state {
++	struct drm_atomic_state base;
++	struct kthread_work hw_work;
++};
++
++#define to_kirin_state(s) container_of(s, struct kirin_atomic_state, base)
++
++static bool dump_state = true;
++module_param(dump_state, bool, 0444);
++MODULE_PARM_DESC(dump_state, "Dump the firmware DSS state at probe");
++
++static bool selftest = false;
++module_param(selftest, bool, 0444);
++MODULE_PARM_DESC(selftest, "Scan out test patterns at probe and log the output CRCs");
++
++/*
++ * Verified on the L410 with Plasma (KWin uses it): no LDI underflow through
++ * cursor moves, shape changes, hiding, window drags and maximize cycles.
++ */
++/*
++ * Route A DP takeover: keep the UEFI pipeline untouched after takeover.
++ * The hardware cursor plane programs RCH6 + OVL0 layer1 and MCTL_SYS, which
++ * blacked out the pinned scanout path once Xorg started. Xorg falls back to
++ * its software cursor when no cursor plane is exposed.
++ */
++static bool cursor_plane = false;
++module_param(cursor_plane, bool, 0444);
++MODULE_PARM_DESC(cursor_plane, "Expose a hardware cursor plane");
++
++static bool rt_commit = true;
++module_param(rt_commit, bool, 0444);
++MODULE_PARM_DESC(rt_commit, "Run nonblocking commits from a SCHED_FIFO thread");
++
++static bool vblank_filter = true;
++module_param(vblank_filter, bool, 0644);
++MODULE_PARM_DESC(vblank_filter, "Filter the interrupt latency out of vblank timestamps");
++
++/*
++ * Route A refreshes the pinned scan buffer from a delayed work because the
++ * DP RCH address latches only once at takeover. 16 ms tracks ~60 Hz.
++ */
++static unsigned int blit_interval_ms = 16;
++module_param(blit_interval_ms, uint, 0644);
++MODULE_PARM_DESC(blit_interval_ms,
++		 "DP fallback blit interval in milliseconds (default 16 = ~60 Hz)");
++
++/*
++ * The DSS scans out through a 32-bit DMA window without an IOMMU; buffers of
++ * other drivers (e.g. Panfrost's) are neither contiguous nor below 4 GiB, and
++ * mapping them bounces through swiotlb for milliseconds before failing.
++ */
++static bool foreign_import;
++module_param(foreign_import, bool, 0644);
++MODULE_PARM_DESC(foreign_import, "Try to import dma-bufs of other drivers");
++
++/*
++ * How far a disabled CRTC (DPMS off, suspend) powers down:
++ *  0: nothing; the scanout goes back to the UEFI framebuffer, as before
++ *     full modesets were supported (only at boot: the UEFI pipeline must
++ *     not have been power cycled yet)
++ *  1: backlight, eDP panel and bridge, DSI link; the DSS stays powered and
++ *     clocked with the LDI stopped
++ *  2: and the DSS clocks
++ *  3: and the DSS power domain (default)
++ *  4: and the vivobus and media1 domains behind it, as the vendor kernel
++ *     does. On the L410 the machine hangs hard shortly after (without the
++ *     DSS touching anything): something else still depends on them.
++ *
++ * Measured on battery at backlight 50/100: screen
++ * off 3.1-3.6 W -> 1.46-1.48 W at levels 1 and 2 (the DSS clocks have other
++ * users and stay on), 1.31 W at level 3.
++ */
++static int power_off = KIRIN_OFF_DSS;
++module_param(power_off, int, 0644);
++MODULE_PARM_DESC(power_off, "Power-down depth when the display is off (0-4, default 3; 4 hangs the L410)");
++
++/* ------------------------------------------------------------------------ */
++/* bring-up diagnostics */
++
++struct dump_range {
++	const char *name;
++	u32 off;
++	u32 len;
++};
++
++static const struct dump_range dss_dump_ranges[] = {
++	{ "DSI0", DSS_DSI0, 0x280 },
++	{ "AIF0", DSS_AIF0, 0x180 },
++	{ "MIF", DSS_MIF, 0x1a0 },
++	{ "MCTL_SYS", DSS_MCTL_SYS, 0x300 },
++	{ "MCTL_CTL0", DSS_MCTL_CTL0, 0x100 },
++	{ "DBG", 0x11000, 0x30 },
++	{ "GLB", DSS_GLB, 0x80 },
++	{ "GLB_INT", DSS_GLB + 0x200, 0x100 },
++	{ "GLB_CLK", DSS_GLB + 0x300, 0x20 },
++	{ "OVL0", DSS_OVL0, 0x360 },
++	{ "DISP_CH0", DSS_DISP_CH0, 0x40 },
++	{ "DBUF0", 0x6e000, 0xc0 },
++	{ "SMMU", DSS_SMMU, 0xc0 },
++	{ "SMMU_CB", DSS_SMMU + 0x200, 0x30 },
++	{ "DISP_GLB", 0xa1000, 0x40 },
++	{ "PIPE_SW", 0xbe000, 0x40 },
++	{ "PIPE_SW_DP", DSS_PIPE_SW_DP, 0x20 },
++	{ "DP_LDI0", DSS_DP_LDI0, 0x140 },
++	{ "DP_LDI0_INT", DSS_DP_LDI0 + 0x240, 0x10 },
++	{ "MCTL_CTL1", DSS_MCTL_CTL(1), 0x100 },
++	{ "OVL1", DSS_OVL1, 0x60 },
++};
++
++static void kirin_dump_block(struct kirin_dss *k, const char *name, u32 off, u32 len)
++{
++	char line[128];
++	int n = 0, cnt = 0;
++	u32 a, v;
++
++	drm_info(&k->drm, "KDUMP ## %s %05x+%x\n", name, off, len);
++	for (a = 0; a < len; a += 4) {
++		v = dss_rd(k, off + a);
++		if (!v)
++			continue;
++		n += scnprintf(line + n, sizeof(line) - n, " %05x=%08x", off + a, v);
++		if (++cnt == 6) {
++			drm_info(&k->drm, "KDUMP%s\n", line);
++			n = cnt = 0;
++		}
++	}
++	if (cnt)
++		drm_info(&k->drm, "KDUMP%s\n", line);
++}
++
++static void kirin_dump_rch(struct kirin_dss *k, unsigned int ch)
++{
++	char name[16];
++	u32 dma = kirin_rch[ch].dma;
++
++	snprintf(name, sizeof(name), "RCH%u_DMA", ch);
++	kirin_dump_block(k, name, dma, 0xe0);
++	snprintf(name, sizeof(name), "RCH%u_DFC", ch);
++	kirin_dump_block(k, name, dma + DFC_BASE, 0x50);
++	snprintf(name, sizeof(name), "RCH%u_BUF", ch);
++	kirin_dump_block(k, name, dma + DMA_BUF_BASE, 0x60);
++}
++
++static void kirin_dump_state(struct kirin_dss *k)
++{
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(dss_dump_ranges); i++)
++		kirin_dump_block(k, dss_dump_ranges[i].name,
++				 dss_dump_ranges[i].off, dss_dump_ranges[i].len);
++	for (i = 0; i < KIRIN_NUM_RCH; i++)
++		if (dss_rd(k, DSS_MCTL_SYS + MCTL_RCH_OV_OEN(i)) ||
++		    (dss_rd(k, kirin_rch[i].dma + DMA_CH_CTL) & CH_CTL_EN))
++			kirin_dump_rch(k, i);
++}
++
++/* ------------------------------------------------------------------------ */
++/* firmware state */
++
++/*
++ * The refresh rate is not recoverable from the timing registers (the pixel
++ * clock comes from the D-PHY PLL), and it is not 60 Hz: the L410 panel runs
++ * at 60.51 Hz. A mode that claims 60 Hz makes compositors schedule frames
++ * against the wrong period (KWin extrapolates the next vblank from it, and
++ * after an idle period its target drifts by milliseconds). Measure it: time
++ * the raw VSYNC status over a number of frames before the interrupt is hooked.
++ */
++#define KIRIN_MEASURE_FRAMES	16
++
++static u64 kirin_measure_frame_ns(struct kirin_dss *k)
++{
++	ktime_t t0 = 0, t = 0;
++	unsigned int i;
++	u32 v;
++
++	for (i = 0; i <= KIRIN_MEASURE_FRAMES; i++) {
++		dsi_wr(k, MIPI_LDI_CPU_ITF_INTS, LDI_INT_VSYNC);
++		if (readl_poll_timeout(k->base + DSS_DSI0 + MIPI_LDI_CPU_ITF_INTS, v,
++				       v & LDI_INT_VSYNC, 20, 50 * USEC_PER_MSEC))
++			return 0;
++		t = ktime_get();
++		if (!i)
++			t0 = t;
++	}
++	return div_u64(ktime_to_ns(ktime_sub(t, t0)), KIRIN_MEASURE_FRAMES);
++}
++
++/*
++ * The DP display path keeps its raster in the DP LDI at 0x7e000, in pixels:
++ * HFP | HBP << 16, HSW - 1, HACT - 1 and the same four for the vertical side.
++ * Rebuild a DRM mode out of it (1920x1080@60 on the W515 panel: HFP 88,
++ * HBP 148, HSW 44, VFP 4, VBP 36, VSW 5 -> 2200 x 1125).
++ */
++static int kirin_read_fw_mode_dp(struct kirin_dss *k)
++{
++	struct drm_display_mode *m = &k->fw_mode;
++	u32 h = dss_rd(k, DSS_DP_LDI0 + DP_LDI_HFP_HBP);
++	u32 v = dss_rd(k, DSS_DP_LDI0 + DP_LDI_VFP_VBP);
++	u32 hfp = h & 0xffff, hbp = h >> 16;
++	u32 vfp = v & 0xffff, vbp = v >> 16;
++	u32 hsw = (dss_rd(k, DSS_DP_LDI0 + DP_LDI_HSW) & 0xffff) + 1;
++	u32 vsw = (dss_rd(k, DSS_DP_LDI0 + DP_LDI_VSW) & 0xffff) + 1;
++
++	memset(m, 0, sizeof(*m));
++	m->hdisplay = (dss_rd(k, DSS_DP_LDI0 + DP_LDI_HACT) & 0xffff) + 1;
++	m->hsync_start = m->hdisplay + hfp;
++	m->hsync_end = m->hsync_start + hsw;
++	m->htotal = m->hsync_end + hbp;
++	m->vdisplay = (dss_rd(k, DSS_DP_LDI0 + DP_LDI_VACT) & 0xffff) + 1;
++	m->vsync_start = m->vdisplay + vfp;
++	m->vsync_end = m->vsync_start + vsw;
++	m->vtotal = m->vsync_end + vbp;
++	m->clock = DIV_ROUND_CLOSEST(m->htotal * m->vtotal * 60, 1000);
++	m->flags = DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC;
++	m->type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED;
++	drm_mode_set_name(m);
++	drm_info(&k->drm, "UEFI DP mode " DRM_MODE_FMT "\n", DRM_MODE_ARG(m));
++	return 0;
++}
++
++/*
++ * Rebuild the mode that UEFI programmed. The DSI host timing registers count
++ * horizontal periods in lane byte clocks; HRZ_CTRL3 holds the active width in
++ * the same unit, which gives the byte clock / pixel clock ratio.
++ */
++static int kirin_read_fw_mode(struct kirin_dss *k)
++{
++	struct drm_display_mode *m = &k->fw_mode;
++	u32 hact, vact, hact_lbc, hsa, hbp, hline, vsa, vbp, vfp;
++	u32 hsw, hbpx, htotal, vtotal, pol;
++	u64 frame_ns;
++
++	hact = (dsi_rd(k, MIPI_LDI_DPI0_HRZ_CTRL2) & 0xfff) + 1;
++	vact = (dsi_rd(k, MIPI_LDI_VRT_CTRL2) & 0xfff) + 1;
++	hact_lbc = (dsi_rd(k, MIPI_LDI_DPI0_HRZ_CTRL3) & 0xfff) + 1;
++	hsa = dsi_rd(k, DSI_VID_HSA_TIME) & 0xfff;
++	hbp = dsi_rd(k, DSI_VID_HBP_TIME) & 0xfff;
++	hline = dsi_rd(k, DSI_VID_HLINE_TIME) & 0x7fff;
++	vsa = dsi_rd(k, DSI_VID_VSA_LINES) & 0x3ff;
++	vbp = dsi_rd(k, DSI_VID_VBP_LINES) & 0x3ff;
++	vfp = dsi_rd(k, DSI_VID_VFP_LINES) & 0x3ff;
++	pol = dsi_rd(k, DSI_DPI_CFG_POL);
++
++	drm_info(&k->drm, "firmware DSI timing: hact %u (%u lbc) hsa %u hbp %u hline %u, vact %u vsa %u vbp %u vfp %u pol %#x\n",
++		 hact, hact_lbc, hsa, hbp, hline, vact, vsa, vbp, vfp, pol);
++
++	if (hact < 64 || vact < 64 || !hact_lbc || hline <= hact_lbc)
++		return -ENODEV;
++
++	/* convert byte-clock periods to pixels */
++	hsw = DIV_ROUND_CLOSEST(hsa * hact, hact_lbc);
++	hbpx = DIV_ROUND_CLOSEST(hbp * hact, hact_lbc);
++	htotal = DIV_ROUND_CLOSEST(hline * hact, hact_lbc);
++	if (htotal < hact + hsw + hbpx + 1)
++		htotal = hact + hsw + hbpx + 1;
++	vtotal = vact + vsa + vbp + vfp;
++
++	m->hdisplay = hact;
++	m->hsync_start = htotal - hsw - hbpx;
++	m->hsync_end = htotal - hbpx;
++	m->htotal = htotal;
++	m->vdisplay = vact;
++	m->vsync_start = vact + vfp;
++	m->vsync_end = vact + vfp + vsa;
++	m->vtotal = vtotal;
++	frame_ns = kirin_measure_frame_ns(k);
++	if (frame_ns > 8 * NSEC_PER_MSEC && frame_ns < 34 * NSEC_PER_MSEC) {
++		m->clock = DIV_ROUND_CLOSEST_ULL((u64)htotal * vtotal * USEC_PER_SEC, frame_ns);
++		drm_info(&k->drm, "measured frame period %llu ns (%llu.%03llu Hz)\n", frame_ns,
++			 div_u64(NSEC_PER_SEC, frame_ns),
++			 div_u64(NSEC_PER_SEC * 1000ULL, frame_ns) % 1000);
++	} else {
++		drm_warn(&k->drm, "can't measure the refresh rate, assuming 60 Hz\n");
++		m->clock = DIV_ROUND_CLOSEST(htotal * vtotal * 60, 1000);
++	}
++	m->flags = (pol & BIT(2) ? DRM_MODE_FLAG_NHSYNC : DRM_MODE_FLAG_PHSYNC) |
++		   (pol & BIT(1) ? DRM_MODE_FLAG_NVSYNC : DRM_MODE_FLAG_PVSYNC);
++	m->type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED;
++	drm_mode_set_name(m);
++
++	drm_info(&k->drm, "firmware mode " DRM_MODE_FMT "\n", DRM_MODE_ARG(m));
++	return 0;
++}
++
++/* Find the read channel and OV0 layer UEFI is scanning out from. */
++static int kirin_find_fw_layer(struct kirin_dss *k)
++{
++	u32 sel = dss_rd(k, DSS_MCTL_SYS + MCTL_RCH_OV0_SEL);
++	unsigned int layer, ch, i;
++	u32 scr, smr;
++
++	if (k->dp_pipe) {
++		u32 size = ((dss_rd(k, DSS_DP_LDI0 + DP_LDI_HACT) & 0xffff) << 16) |
++			   (dss_rd(k, DSS_DP_LDI0 + DP_LDI_VACT) & 0xffff);
++
++		/* prefer the channel UEFI bound to OV1 */
++		for (ch = 0; ch < KIRIN_NUM_RCH; ch++)
++			if (dss_rd(k, DSS_MCTL_SYS + MCTL_RCH_OV_OEN(ch)) &
++			    MCTL_OV_OEN_OV1)
++				break;
++		/* otherwise the enabled channel whose DFC carries the DP size */
++		if (ch == KIRIN_NUM_RCH)
++			for (ch = 0; ch < KIRIN_NUM_RCH; ch++) {
++				if (ch == KIRIN_CURSOR_RCH || ch == 7)
++					continue;
++				if (!(dss_rd(k, kirin_rch[ch].dma + DMA_CH_CTL) & CH_CTL_EN))
++					continue;
++				if (dss_rd(k, kirin_rch[ch].dma + DFC_BASE + DFC_DISP_SIZE) == size)
++					break;
++			}
++		if (ch == KIRIN_NUM_RCH) {
++			for (i = 0; i < KIRIN_NUM_RCH; i++)
++				drm_err(&k->drm, "ch%u oen %#x ch_ctl %#x size %#x addr %#x\n", i,
++					dss_rd(k, DSS_MCTL_SYS + MCTL_RCH_OV_OEN(i)),
++					dss_rd(k, kirin_rch[i].dma + DMA_CH_CTL),
++					dss_rd(k, kirin_rch[i].dma + DFC_BASE + DFC_DISP_SIZE),
++					dss_rd(k, kirin_rch[i].dma + DMA_DATA_ADDR0));
++			drm_err(&k->drm, "no scanning channel for the DP pipe (size %#x)\n", size);
++			return -ENODEV;
++		}
++		drm_info(&k->drm, "DP pipe: firmware scans out RCH%u\n", ch);
++		for (layer = 0; layer < OV_NUM_LAYERS; layer++)
++			if (dss_rd(k, k->ovl + OV_LAYER(layer) + OV_LAYER_CFG) & BIT(0))
++				goto found;
++		layer = 0;		/* UEFI leaves layer 0 armed */
++		goto found;
++	}
++
++	for (layer = 0; layer < 7; layer++) {
++		ch = (sel >> (4 * (layer + 1))) & 0xf;
++		if (ch >= KIRIN_NUM_RCH)
++			continue;
++		if (!(dss_rd(k, DSS_OVL0 + OV_LAYER(layer) + OV_LAYER_CFG) & BIT(0)))
++			continue;
++		if (!(dss_rd(k, DSS_MCTL_SYS + MCTL_RCH_OV_OEN(ch)) & MCTL_OV_OEN_OV0))
++			continue;
++		goto found;
++	}
++	drm_err(&k->drm, "no active OV0 layer (RCH_OV0_SEL %#x)\n", sel);
++	return -ENODEV;
++
++found:
++	k->ch = ch;
++	k->layer = layer;
++	k->fw_addr = dss_rd(k, kirin_rch[ch].dma + DMA_DATA_ADDR0);
++	k->fw_stride = dss_rd(k, kirin_rch[ch].dma + DMA_STRIDE0);
++	k->fw_ctrl = dss_rd(k, kirin_rch[ch].dma + DMA_CTRL);
++	k->fw_fmt = dss_rd(k, kirin_rch[ch].dma + DFC_BASE + DFC_DISP_FMT);
++
++	scr = dss_rd(k, DSS_SMMU + SMMU_SCR);
++	smr = dss_rd(k, DSS_SMMU + SMMU_SMRX_NS(kirin_rch[ch].smr_first));
++	k->smmu_translate = !(scr & SMMU_SCR_GLB_BYPASS) && !(smr & SMMU_SMR_BYPASS);
++	k->fw_translate = k->smmu_translate;
++	k->fw_mif1 = dss_rd(k, DSS_MIF + MIF_CH(ch) + MIF_CTRL1);
++	for (i = 0; i < kirin_rch[ch].smr_num; i++)
++		k->fw_smr[i] = dss_rd(k, DSS_SMMU + SMMU_SMRX_NS(kirin_rch[ch].smr_first + i));
++
++	drm_info(&k->drm, "firmware scans out RCH%u on OV0 layer %u: addr %#x stride %u ctrl %#x fmt %#x, SMMU scr %#x smr %#x%s\n",
++		 ch, layer, dss_rd(k, kirin_rch[ch].dma + DMA_DATA_ADDR0),
++		 dss_rd(k, kirin_rch[ch].dma + DMA_STRIDE0) * 16,
++		 dss_rd(k, kirin_rch[ch].dma + DMA_CTRL),
++		 dss_rd(k, kirin_rch[ch].dma + DFC_BASE + DFC_DISP_FMT),
++		 scr, smr, k->smmu_translate ? " (translating)" : "");
++
++	for (i = 0; i < kirin_rch[ch].smr_num; i++)
++		if (dss_rd(k, DSS_SMMU + SMMU_SMRX_NS(kirin_rch[ch].smr_first + i)) != smr)
++			drm_warn(&k->drm, "RCH%u SMR%u differs\n", ch, i);
++
++	/* channel settings UEFI left, reused for the other channels we program */
++	k->rch_ctl = dss_rd(k, kirin_rch[ch].dma + DMA_CH_CTL) & ~CH_CTL_EN;
++	k->rch_buf_ctrl = dss_rd(k, kirin_rch[ch].dma + DMA_BUF_BASE + DMA_BUF_CTRL);
++	k->rch_bitext = dss_rd(k, kirin_rch[ch].dma + DFC_BASE + DFC_BITEXT_CTL);
++
++	/* cursor: a scaler-less channel on the layer above the firmware's */
++	k->cursor_ch = ch == 6 ? 7 : 6;
++	k->cursor_layer = layer + 1;
++	if (cursor_plane && k->cursor_layer >= OV_NUM_LAYERS - 1)
++		cursor_plane = false;
++	return 0;
++}
++
++/* ------------------------------------------------------------------------ */
++/* scanout programming */
++
++const struct kirin_format *kirin_find_format(u32 fourcc)
++{
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(kirin_formats); i++)
++		if (kirin_formats[i].fourcc == fourcc)
++			return &kirin_formats[i];
++	return NULL;
++}
++
++void kirin_mutex_lock(struct kirin_dss *k)
++{
++	dss_wr(k, k->mctl + MCTL_CTL_MUTEX, 1);
++}
++
++void kirin_mutex_unlock(struct kirin_dss *k)
++{
++	dss_wr(k, k->mctl + MCTL_CTL_MUTEX, 0);
++}
++
++/*
++ * Stage29: always write the complete DFC_DISP_FMT value and verify the
++ * format field latched.  Relying on read-modify-write state across UEFI
++ * takeover, DPMS cycles or compositor/session switches left the DFC colour
++ * format stale and caused intermittent RGB channel errors.
++ */
++static void kirin_dfc_write_fmt(struct kirin_dss *k, unsigned int ch, u8 dfc_fmt)
++{
++	const struct kirin_rch *r = &kirin_rch[ch];
++	u32 off = r->dma + DFC_BASE + DFC_DISP_FMT;
++	u32 want = (u32)dfc_fmt << 1;
++	u32 old = dss_rd(k, off);
++	u32 val = (old & ~GENMASK(5, 1)) | (want & GENMASK(5, 1));
++	u32 rd = old;
++	int i;
++
++	for (i = 0; i < 2; i++) {
++		dss_wr(k, off, val);
++		rd = dss_rd(k, off);
++		if ((rd & GENMASK(5, 1)) == (val & GENMASK(5, 1)))
++			return;
++	}
++	drm_warn(&k->drm,
++		 "DP: DFC format write did not latch ch%u want %#x got %#x old %#x\n",
++		 ch, val, rd, old);
++}
++
++static inline void kirin_dfc_write_format(struct kirin_dss *k, unsigned int ch,
++					  const struct kirin_format *fmt)
++{
++	kirin_dfc_write_fmt(k, ch, fmt->dfc_fmt);
++}
++
++static void kirin_dp_dfc_force_reprogram(struct kirin_dss *k)
++{
++	if (!k->dp_pipe || !k->scan_dfc_valid)
++		return;
++	kirin_dfc_write_fmt(k, k->ch, k->scan_dfc_fmt);
++	drm_info(&k->drm,
++		 "DP: forced DFC format refresh on RCH%u (dfc_fmt=%u)\n",
++		 k->ch, k->scan_dfc_fmt);
++}
++
++/*
++ * Point the firmware's read channel at a new buffer. Everything else about the
++ * channel (size, AIF/MIF, DMA buffer, OV layer) stays as UEFI set it up, as the
++ * framebuffer has the same size as the mode. Must be called with the MCTL
++ * mutex held; the hardware latches the channel at the next frame start after
++ * the mutex is released.
++ */
++static void kirin_rch_update(struct kirin_dss *k, dma_addr_t addr, u32 pitch,
++			     const struct kirin_format *fmt)
++{
++	const struct kirin_rch *r = &kirin_rch[k->ch];
++	unsigned int i;
++
++	if (k->smmu_translate) {
++		/* feed physical addresses: bypass the SMMU for this channel */
++		for (i = 0; i < r->smr_num; i++)
++			dss_rmw(k, DSS_SMMU + SMMU_SMRX_NS(r->smr_first + i),
++				SMMU_SMR_BYPASS, SMMU_SMR_BYPASS);
++		dss_rmw(k, r->dma + DMA_CTRL, DMA_CTRL_MMU_EN, 0);
++		dss_rmw(k, DSS_MIF + MIF_CH(k->ch) + MIF_CTRL1, ~0u, MIF_CTRL1_BYPASS);
++		k->smmu_translate = false;
++	}
++
++	dss_rmw(k, r->dma + DMA_CTRL, GENMASK(7, 3), DMA_CTRL_FMT(fmt->dma_fmt));
++	dss_wr(k, r->dma + DMA_DATA_ADDR0, lower_32_bits(addr));
++	dss_wr(k, r->dma + DMA_STRIDE0, pitch / 16);
++	kirin_dfc_write_format(k, k->ch, fmt);
++	dss_wr(k, DSS_MCTL_SYS + MCTL_RCH_FLUSH_EN(k->ch), 1);
++}
++
++/*
++ * Point the channel back at the firmware framebuffer (UEFI keeps its memory
++ * reserved), so that nothing fetches from buffers DRM may free.
++ */
++static void kirin_rch_restore_fw(struct kirin_dss *k)
++{
++	const struct kirin_rch *r = &kirin_rch[k->ch];
++	unsigned int i;
++
++	kirin_mutex_lock(k);
++	for (i = 0; i < r->smr_num; i++)
++		dss_wr(k, DSS_SMMU + SMMU_SMRX_NS(r->smr_first + i), k->fw_smr[i]);
++	dss_wr(k, DSS_MIF + MIF_CH(k->ch) + MIF_CTRL1, k->fw_mif1);
++	dss_wr(k, r->dma + DMA_CTRL, k->fw_ctrl);
++	dss_wr(k, r->dma + DMA_DATA_ADDR0, k->fw_addr);
++	dss_wr(k, r->dma + DMA_STRIDE0, k->fw_stride);
++	dss_wr(k, r->dma + DFC_BASE + DFC_DISP_FMT, k->fw_fmt);
++	dss_wr(k, DSS_MCTL_SYS + MCTL_RCH_FLUSH_EN(k->ch), 1);
++	kirin_mutex_unlock(k);
++	k->smmu_translate = k->fw_translate;
++}
++
++/* ------------------------------------------------------------------------ */
++/* plane */
++
++static int kirin_plane_atomic_check(struct drm_plane *plane,
++				    struct drm_atomic_state *state)
++{
++	struct drm_plane_state *new = drm_atomic_get_new_plane_state(state, plane);
++	struct drm_crtc_state *crtc_state;
++	struct drm_framebuffer *fb = new->fb;
++	int ret;
++
++	if (!new->crtc)
++		return 0;
++
++	crtc_state = drm_atomic_get_new_crtc_state(state, new->crtc);
++	ret = drm_atomic_helper_check_plane_state(new, crtc_state,
++						  DRM_PLANE_NO_SCALING,
++						  DRM_PLANE_NO_SCALING,
++						  false, true);
++	if (ret || !new->visible)
++		return ret;
++
++	drm_dbg_kms(plane->dev, "AC plane: src=%dx%d crtc=%dx%d\n",
++		    (int)(new->src_w >> 16), (int)(new->src_h >> 16),
++		    crtc_state->mode.hdisplay, crtc_state->mode.vdisplay);
++	/* the firmware layer is programmed for a full-screen source */
++	if (new->src_x || new->src_y ||
++	    (new->src_w >> 16) != crtc_state->mode.hdisplay ||
++	    (new->src_h >> 16) != crtc_state->mode.vdisplay)
++		return -EINVAL;
++	if (fb->pitches[0] % 16 || fb->offsets[0] % 16)
++		return -EINVAL;
++	if (!kirin_find_format(fb->format->format))
++		return -EINVAL;
++	return 0;
++}
++
++/*
++ * Route A: the RCH address register only latches once (at takeover), so the
++ * channel is pinned to one physically contiguous buffer (scan_dma) and every
++ * DRM flip is blitted into its cacheable (WB) alias instead of reprogramming
++ * the hardware.
++ */
++
++static void kirin_dp_blit(struct kirin_dss *k, struct drm_framebuffer *fb,
++			  void *dst_wb)
++{
++	struct drm_gem_dma_object *obj = drm_fb_dma_get_gem_obj(fb, 0);
++	dma_addr_t src_dma = obj ? obj->dma_addr + fb->offsets[0] : 0;
++	size_t src_size = (size_t)fb->height * fb->pitches[0];
++	unsigned int h = min_t(unsigned int, fb->height, 1080);
++	unsigned int w = min_t(unsigned int, fb->width, 1920);
++	const unsigned int dst_pitch = 1920 * 4;
++	const unsigned int cx = w / 2, cy = h / 2;
++	const u8 *src;
++	u8 *dst = dst_wb;
++	unsigned int y;
++	void *map;
++
++	if (!dst || !obj || !h || !w)
++		return;
++	map = memremap(src_dma, src_size, MEMREMAP_WB);
++	if (!map)
++		return;
++	src = map;
++	/*
++	 * The GEM buffer is a WC (non-cacheable) allocation, so the direct
++	 * map alias may hold stale lines: clean+invalidate before reading.
++	 */
++	dcache_clean_inval_poc((unsigned long)src,
++			       (unsigned long)src + src_size);
++	mutex_lock(&k->blit_lock);
++	for (y = 0; y < h; y++)
++		memcpy(dst + y * dst_pitch, src + y * fb->pitches[0], w * 4);
++	/* push the new frame out of the D-cache for the DSS DMA */
++	dcache_clean_poc((unsigned long)dst,
++			 (unsigned long)dst + (size_t)h * dst_pitch);
++	k->blit_count++;
++	k->last_src_dma = src_dma;
++	k->last_src_px = *(const u32 *)(src + cy * fb->pitches[0] + cx * 4);
++	k->last_dst_px = READ_ONCE(*(u32 *)(dst + cy * dst_pitch + cx * 4));
++	k->last_dram_px = k->last_dst_px;
++	if (!k->blit_logged && (k->last_src_px || k->last_dst_px)) {
++		k->blit_logged = true;
++		drm_info(&k->drm,
++			 "DP: first blit src %pad px %#x -> dst %#x (blit %llu)\n",
++			 &k->last_src_dma, k->last_src_px,
++			 k->last_dst_px, k->blit_count);
++	}
++	mutex_unlock(&k->blit_lock);
++	memunmap(map);
++}
++
++static unsigned long kirin_blit_delay(void)
++{
++	unsigned int ms = READ_ONCE(blit_interval_ms);
++
++	if (!ms)
++		ms = 16;
++	else if (ms > 1000)
++		ms = 1000;
++	return msecs_to_jiffies(ms);
++}
++
++/*
++ * Fallback refresher: Xorg (AccelMethod none, ShadowFB false) can draw into
++ * the front buffer without issuing a page flip, so re-blit the pinned
++ * framebuffer while it exists.  A cached 8 MB copy costs ~1 ms.
++ */
++static void kirin_blit_work(struct work_struct *work)
++{
++	struct kirin_dss *k = container_of(to_delayed_work(work),
++					   struct kirin_dss, blit_work);
++	struct drm_framebuffer *fb;
++	unsigned long flags;
++
++	spin_lock_irqsave(&k->pinned_lock, flags);
++	fb = k->pinned_fb;
++	if (fb)
++		drm_framebuffer_get(fb);
++	spin_unlock_irqrestore(&k->pinned_lock, flags);
++
++	if (fb && k->hw_on && k->scan_wb)
++		kirin_dp_blit(k, fb, k->scan_wb);
++	if (fb)
++		drm_framebuffer_put(fb);
++
++	spin_lock_irqsave(&k->pinned_lock, flags);
++	fb = k->pinned_fb;
++	spin_unlock_irqrestore(&k->pinned_lock, flags);
++	if (fb)
++		schedule_delayed_work(&k->blit_work, kirin_blit_delay());
++}
++
++/*
++ * Flip OVL0 layer 0 read-channel selector between the UEFI channel and the
++ * second read channel.  This keeps OVL0 layer 0 always enabled (avoiding the
++ * layer-off LDI underflow seen during bring-up) and toggles the source buffer
++ * atomically under the MCTL mutex.
++ */
++static void kirin_dp_dbuf_flip(struct kirin_dss *k, unsigned int ch)
++{
++	unsigned long flags;
++	u32 sel;
++
++	spin_lock_irqsave(&k->irq_lock, flags);
++	dss_wr(k, k->mctl + MCTL_CTL_MUTEX, 1);
++	sel = dss_rd(k, DSS_MCTL_SYS + MCTL_RCH_OV0_SEL);
++	sel &= ~(0xf << 4);		/* layer 0 read-channel nibble */
++	sel |= (ch & 0xf) << 4;
++	dss_wr(k, DSS_MCTL_SYS + MCTL_RCH_OV0_SEL, sel);
++	dss_wr(k, DSS_MCTL_SYS + MCTL_RCH_FLUSH_EN(ch), 1);
++	dss_wr(k, DSS_MCTL_SYS + MCTL_OV0_FLUSH_EN, 0xd);
++	dss_wr(k, k->mctl + MCTL_CTL_MUTEX, 0);
++	spin_unlock_irqrestore(&k->irq_lock, flags);
++	k->dbuf_flips++;
++}
++
++/*
++ * vblank-driven blitter: at each DP LDI VSYNC, flip to the buffer filled
++ * during the previous frame, then copy the next frame into the hidden buffer.
++ * The copy runs during active scanout on a buffer that is not being scanned,
++ * so the visible buffer is never partially overwritten.
++ */
++static int kirin_dp_blit_thread(void *data)
++{
++	struct kirin_dss *k = data;
++	u64 seen = atomic64_read(&k->blit_seq);
++	unsigned int front = k->ch;
++	bool copied = false;
++
++	while (!kthread_should_stop()) {
++		struct drm_framebuffer *fb;
++		unsigned long flags;
++		u8 *dst;
++		long ret;
++
++		ret = wait_event_interruptible_timeout(k->blit_wait,
++			atomic64_read(&k->blit_seq) != seen ||
++			kthread_should_stop(),
++			msecs_to_jiffies(100));
++		if (kthread_should_stop())
++			break;
++		if (ret <= 0)
++			continue;
++		seen = atomic64_read(&k->blit_seq);
++
++		if (!READ_ONCE(k->hw_on)) {
++			copied = false;
++			continue;
++		}
++
++		if (k->dp_dbuf && copied) {
++			unsigned int next = front == k->ch ? k->dbuf_ch : k->ch;
++
++			kirin_dp_dbuf_flip(k, next);
++			front = next;
++			copied = false;
++		}
++
++		spin_lock_irqsave(&k->pinned_lock, flags);
++		fb = k->pinned_fb;
++		if (fb)
++			drm_framebuffer_get(fb);
++		spin_unlock_irqrestore(&k->pinned_lock, flags);
++		if (!fb)
++			goto sync_seq;
++
++		dst = !k->dp_dbuf ? k->scan_wb :
++		      (front == k->ch ? k->dbuf_wb : k->scan_wb);
++		if (dst)
++			kirin_dp_blit(k, fb, dst);
++		drm_framebuffer_put(fb);
++		if (k->dp_dbuf)
++			copied = true;
++sync_seq:
++		/* swallow any vblank that arrived while copying: flip on the next one */
++		seen = atomic64_read(&k->blit_seq);
++	}
++	return 0;
++}
++
++/*
++ * Route A: allocate the pinned scanout buffer, map it write-back and point
++ * RCH2 at it once, while the first address write still latches.
++ */
++static void kirin_dp_scan_setup(struct kirin_dss *k,
++				const struct kirin_format *fmt, size_t size)
++{
++	const struct kirin_rch *r = &kirin_rch[k->ch];
++	dma_addr_t dma;
++	void *va;
++
++	va = dma_alloc_coherent(k->drm.dev, size, &dma, GFP_KERNEL);
++	if (!va) {
++		drm_err(&k->drm, "DP: no memory for the scanout buffer\n");
++		return;
++	}
++	k->scan_wb = memremap(dma, size, MEMREMAP_WB);
++	if (!k->scan_wb) {
++		drm_err(&k->drm, "DP: cannot map the scanout buffer\n");
++		dma_free_coherent(k->drm.dev, size, va, dma);
++		return;
++	}
++	memset(k->scan_wb, 0, size);
++	dcache_clean_poc((unsigned long)k->scan_wb,
++			 (unsigned long)k->scan_wb + size);
++	k->scan_dma = dma;
++
++	dss_wr(k, k->mctl + MCTL_CTL_MUTEX, 1);
++	dss_rmw(k, r->dma + DMA_CTRL, GENMASK(7, 3), DMA_CTRL_FMT(fmt->dma_fmt));
++	dss_wr(k, r->dma + DMA_DATA_ADDR0, lower_32_bits(dma));
++	dss_wr(k, r->dma + DMA_STRIDE0, 1920 * 4 / 16);
++	k->scan_dfc_fmt = fmt->dfc_fmt;
++	k->scan_dfc_valid = true;
++	kirin_dfc_write_format(k, k->ch, fmt);
++	dss_wr(k, DSS_MCTL_SYS + MCTL_RCH_FLUSH_EN(k->ch), 1);
++	dss_wr(k, k->mctl + MCTL_CTL_MUTEX, 0);
++
++	drm_info(&k->drm, "DP: scanout pinned to %pad (WB %px) dfc_fmt %u\n",
++		 &k->scan_dma, k->scan_wb, k->scan_dfc_fmt);
++}
++
++
++/*
++ * Allocate and program a second full-screen read channel (RCH3) for double
++ * buffering.  The channel is configured but remains unselected: OVL0 layer 0
++ * continues to scan the original UEFI channel until the first VSYNC flip.
++ */
++static bool kirin_dp_dbuf_setup(struct kirin_dss *k,
++				const struct kirin_format *fmt, size_t size)
++{
++	unsigned int ch = KIRIN_DP_RCH;
++	const struct kirin_rch *r;
++	dma_addr_t dma;
++	void *va, *wb;
++	u32 oen, starty, sel;
++	u32 rd_addr, rd_ctl, rd_oen, rd_sel;
++	unsigned int i;
++
++	if (!k->dp_pipe || ch == k->ch)
++		return false;
++	r = &kirin_rch[ch];
++	va = dma_alloc_coherent(k->drm.dev, size, &dma, GFP_KERNEL);
++	if (!va) {
++		drm_err(&k->drm, "DP: no memory for the second scanout buffer\n");
++		return false;
++	}
++	wb = memremap(dma, size, MEMREMAP_WB);
++	if (!wb) {
++		drm_err(&k->drm, "DP: cannot map the second scanout buffer\n");
++		dma_free_coherent(k->drm.dev, size, va, dma);
++		return false;
++	}
++	memset(wb, 0, size);
++	dcache_clean_poc((unsigned long)wb, (unsigned long)wb + size);
++	k->dbuf_wb = wb;
++	k->dbuf_dma = dma;
++	k->dbuf_ch = ch;
++
++	oen = dss_rd(k, DSS_MCTL_SYS + MCTL_RCH_OV_OEN(k->ch));
++	starty = dss_rd(k, DSS_MCTL_SYS + MCTL_RCH_STARTY(k->ch));
++	sel = dss_rd(k, DSS_MCTL_SYS + MCTL_RCH_OV0_SEL);
++
++	/* open the module/channel clocks the takeover path never touched */
++	dss_wr(k, DSS_GLB + GLB_MODULE_CLK_SEL, 0x01800000);
++	dss_wr(k, DSS_DISP_GLB + MODULE_CORE_CLK_SEL, 0x00030000);
++	dss_wr(k, r->dma + DMA_CH_CLK_SEL, 0);
++	dss_wr(k, r->dma + DMA_FBCD_CTRL_GATE, 0xc);
++
++	dss_wr(k, k->mctl + MCTL_CTL_MUTEX, 1);
++	dss_wr(k, k->mctl + MCTL_CTL_MUTEX_RCH(ch), 1);
++	for (i = 0; i < r->smr_num; i++)
++		dss_wr(k, DSS_SMMU + SMMU_SMRX_NS(r->smr_first + i),
++		       SMMU_SMR_BYPASS);
++	dss_wr(k, r->dma + DMA_OFT_X0, 0);
++	dss_wr(k, r->dma + DMA_OFT_Y0, 0);
++	dss_wr(k, r->dma + DMA_OFT_X1, 1920 / 4 - 1);
++	dss_wr(k, r->dma + DMA_OFT_Y1, 1080 - 1);
++	dss_wr(k, r->dma + DMA_MASK0, 0);
++	dss_wr(k, r->dma + DMA_MASK1, 0);
++	dss_wr(k, r->dma + DMA_STRETCH_SIZE_VRT, 1080 - 1);
++	dss_wr(k, r->dma + DMA_CTRL, DMA_CTRL_FMT(fmt->dma_fmt));
++	dss_wr(k, r->dma + DMA_TILE_SCRAM, 0);
++	dss_wr(k, r->dma + DMA_DATA_ADDR0, lower_32_bits(dma));
++	dss_wr(k, r->dma + DMA_STRIDE0, 1920 * 4 / 16);
++	dss_wr(k, r->dma + DMA_STRETCH_STRIDE0, 0);
++	dss_wr(k, r->dma + DMA_BUF_BASE + DMA_BUF_CTRL, k->rch_buf_ctrl);
++	dss_wr(k, r->dma + DMA_CH_CTL, k->rch_ctl | CH_CTL_EN);
++	dss_wr(k, r->dma + DFC_BASE + DFC_DISP_SIZE,
++	       ((1920 - 1) << 16) | (1080 - 1));
++	dss_wr(k, r->dma + DFC_BASE + DFC_PIX_IN_NUM, 0);
++	kirin_dfc_write_format(k, ch, fmt);
++	dss_wr(k, r->dma + DFC_BASE + DFC_CLIP_CTL_HRZ, 0);
++	dss_wr(k, r->dma + DFC_BASE + DFC_CLIP_CTL_VRZ, 0);
++	dss_wr(k, r->dma + DFC_BASE + DFC_CTL_CLIP_EN, 1);
++	dss_wr(k, r->dma + DFC_BASE + DFC_ICG_MODULE, 1);
++	dss_wr(k, r->dma + DFC_BASE + DFC_DITHER_ENABLE, 0);
++	dss_wr(k, r->dma + DFC_BASE + DFC_PADDING_CTL, 0);
++	dss_wr(k, r->dma + DFC_BASE + DFC_BITEXT_CTL, k->rch_bitext);
++	dss_wr(k, DSS_MCTL_SYS + MCTL_RCH_STARTY(ch), starty);
++	dss_wr(k, DSS_MCTL_SYS + MCTL_RCH_OV_OEN(ch), oen);
++	dss_wr(k, DSS_MCTL_SYS + MCTL_RCH_FLUSH_EN(ch), 1);
++	dss_wr(k, DSS_MCTL_SYS + MCTL_OV0_FLUSH_EN, 0xd);
++	dss_wr(k, k->mctl + MCTL_CTL_MUTEX, 0);
++
++	rd_addr = dss_rd(k, r->dma + DMA_DATA_ADDR0);
++	rd_ctl = dss_rd(k, r->dma + DMA_CH_CTL);
++	rd_oen = dss_rd(k, DSS_MCTL_SYS + MCTL_RCH_OV_OEN(ch));
++	rd_sel = dss_rd(k, DSS_MCTL_SYS + MCTL_RCH_OV0_SEL);
++	if (rd_addr != lower_32_bits(dma) || !(rd_ctl & CH_CTL_EN) ||
++	    rd_oen != oen ||
++	    (rd_sel & (0xf << 4)) != (sel & (0xf << 4))) {
++		drm_err(&k->drm,
++			"DP: RCH%u double buffer setup failed (%#x/%#x ctl %#x oen %#x/%#x sel %#x/%#x clk %#x/%#x), using single buffer\n",
++			ch, rd_addr, lower_32_bits(dma), rd_ctl, rd_oen, oen,
++			rd_sel, sel, dss_rd(k, r->dma + DMA_CH_CLK_SEL),
++			dss_rd(k, r->dma + DMA_FBCD_CTRL_GATE));
++		/* Stage29: capture MIF/clock/DMA state around the failed RCH3 setup */
++		drm_err(&k->drm,
++			"DP: RCH%u diag: MIF_EN=%#x CH%u_CTRL0=%#x CH%u_CTRL0=%#x CH%u_CTRL1=%#x CMD_RELOAD=%#x GLB_CLK=%#x CORE_CLK=%#x CH_CLK=%#x FBCD=%#x DMA_CTRL=%#x DFC_FMT=%#x\n",
++			ch,
++			dss_rd(k, DSS_MIF + MIF_ENABLE),
++			k->ch, dss_rd(k, DSS_MIF + MIF_CH(k->ch) + MIF_CTRL0),
++			ch, dss_rd(k, DSS_MIF + MIF_CH(ch) + MIF_CTRL0),
++			ch, dss_rd(k, DSS_MIF + MIF_CH(ch) + MIF_CTRL1),
++			dss_rd(k, DSS_MIF + MIF_CMD_RELOAD),
++			dss_rd(k, DSS_GLB + GLB_MODULE_CLK_SEL),
++			dss_rd(k, DSS_DISP_GLB + MODULE_CORE_CLK_SEL),
++			dss_rd(k, r->dma + DMA_CH_CLK_SEL),
++			dss_rd(k, r->dma + DMA_FBCD_CTRL_GATE),
++			dss_rd(k, r->dma + DMA_CTRL),
++			dss_rd(k, r->dma + DFC_BASE + DFC_DISP_FMT));
++		dss_wr(k, k->mctl + MCTL_CTL_MUTEX, 1);
++		dss_wr(k, DSS_MCTL_SYS + MCTL_RCH_OV_OEN(ch), 0);
++		dss_rmw(k, r->dma + DMA_CH_CTL, CH_CTL_EN, 0);
++		dss_wr(k, k->mctl + MCTL_CTL_MUTEX, 0);
++		k->dbuf_wb = NULL;
++		k->dbuf_dma = 0;
++		k->dbuf_ch = 0;
++		memunmap(wb);
++		dma_free_coherent(k->drm.dev, size, va, dma);
++		return false;
++	}
++	k->dp_dbuf = true;
++	drm_info(&k->drm,
++		 "DP: double buffer ready: front RCH%u %pad, back RCH%u %pad\n",
++		 k->ch, &k->scan_dma, ch, &k->dbuf_dma);
++	return true;
++}
++
++static void kirin_plane_atomic_update(struct drm_plane *plane,
++				      struct drm_atomic_state *state)
++{
++	struct kirin_dss *k = to_kirin(plane->dev);
++	struct drm_plane_state *new = drm_atomic_get_new_plane_state(state, plane);
++	struct drm_framebuffer *fb = new->fb;
++	const struct kirin_format *fmt;
++	dma_addr_t addr;
++
++	if (!new->visible || !fb || !k->hw_on)
++		return;
++
++	if (k->dp_pipe) {
++		struct drm_framebuffer *old = NULL;
++		unsigned long flags;
++
++		/* Route A: the vblank blitter picks up pinned_fb */
++		spin_lock_irqsave(&k->pinned_lock, flags);
++		if (k->pinned_fb != fb) {
++			old = k->pinned_fb;
++			k->pinned_fb = fb;
++			drm_framebuffer_get(fb);
++		}
++		spin_unlock_irqrestore(&k->pinned_lock, flags);
++		if (old)
++			drm_framebuffer_put(old);
++		if (fb->format && k->pinned_fourcc != fb->format->format) {
++			bool was_pinned = k->pinned_fourcc != 0;
++
++			k->pinned_fourcc = fb->format->format;
++			if (was_pinned)
++				drm_info(&k->drm,
++					 "DP: primary fb format now %#x, forcing DFC refresh\n",
++					 k->pinned_fourcc);
++			if (was_pinned && k->scan_dfc_valid) {
++				kirin_mutex_lock(k);
++				kirin_dfc_write_fmt(k, k->ch, k->scan_dfc_fmt);
++				kirin_mutex_unlock(k);
++			}
++		}
++		if (!k->blit_task)
++			schedule_delayed_work(&k->blit_work, kirin_blit_delay());
++		return;
++	}
++
++	addr = drm_fb_dma_get_gem_addr(fb, new, 0);
++	fmt = kirin_find_format(fb->format->format);
++	if (k->primary_setup) {
++		kirin_rch_update(k, addr, fb->pitches[0], fmt);
++	} else {
++		/* first frame after a power-up: the whole channel and layer */
++		kirin_primary_program(k, addr, fb->pitches[0], fmt);
++		k->primary_setup = true;
++	}
++}
++
++static const struct drm_plane_helper_funcs kirin_plane_helper_funcs = {
++	.atomic_check = kirin_plane_atomic_check,
++	.atomic_update = kirin_plane_atomic_update,
++};
++
++static bool kirin_plane_format_mod_supported(struct drm_plane *plane,
++					     u32 format, u64 modifier)
++{
++	return modifier == DRM_FORMAT_MOD_LINEAR;
++}
++
++static const struct drm_plane_funcs kirin_plane_funcs = {
++	.update_plane = drm_atomic_helper_update_plane,
++	.disable_plane = drm_atomic_helper_disable_plane,
++	.destroy = drm_plane_cleanup,
++	.reset = drm_atomic_helper_plane_reset,
++	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
++	.atomic_destroy_state = drm_atomic_helper_plane_destroy_state,
++	.format_mod_supported = kirin_plane_format_mod_supported,
++};
++
++/* ------------------------------------------------------------------------ */
++/* cursor plane: a scaler-less read channel on an upper OV0 layer */
++
++#define KIRIN_CURSOR_MAX	256
++
++static int kirin_cursor_atomic_check(struct drm_plane *plane,
++				     struct drm_atomic_state *state)
++{
++	struct drm_plane_state *new = drm_atomic_get_new_plane_state(state, plane);
++	struct drm_crtc_state *crtc_state;
++	int ret;
++
++	if (!new->crtc)
++		return 0;
++
++	crtc_state = drm_atomic_get_new_crtc_state(state, new->crtc);
++	ret = drm_atomic_helper_check_plane_state(new, crtc_state,
++						  DRM_PLANE_NO_SCALING,
++						  DRM_PLANE_NO_SCALING,
++						  true, true);
++	if (ret || !new->visible)
++		return ret;
++
++	if (new->fb->width > KIRIN_CURSOR_MAX ||
++	    new->fb->height > KIRIN_CURSOR_MAX ||
++	    new->fb->pitches[0] % 16 || new->fb->offsets[0] % 16 ||
++	    new->fb->format->cpp[0] != 4)
++		return -EINVAL;
++	return 0;
++}
++
++/*
++ * Program a whole scaler-less read channel + OV layer (called with the MCTL
++ * mutex held). The DMA fetches whole 16-byte units, so the source window is
++ * widened to a multiple of 4 pixels and the DFC clips the extra pixels off
++ * again. The DMA starts at the first fetched pixel, with zero DMA window
++ * offsets. Used for the cursor, and for the primary plane after a power-up.
++ *
++ * The layer is never switched off again once used: turning an OV layer off
++ * and flushing OV0 is what left the LDI in permanent underflow during
++ * bring-up. Hiding the cursor shows a transparent buffer instead.
++ */
++void kirin_layer_program(struct kirin_dss *k, unsigned int ch, unsigned int layer,
++			 dma_addr_t addr, u32 pitch, const struct kirin_format *fmt,
++			 u32 sx, u32 w, u32 h, u32 dx, u32 dy, u32 alpha)
++{
++	const struct kirin_rch *r = &kirin_rch[ch];
++	u32 ax0, ax1, clip_l, clip_r, sel;
++	unsigned int i;
++
++	ax0 = round_down(sx, 4);
++	ax1 = round_up(sx + w, 4);
++	clip_l = sx - ax0;
++	clip_r = ax1 - (sx + w);
++	addr += ax0 * 4;
++
++	for (i = 0; i < r->smr_num; i++)
++		dss_wr(k, DSS_SMMU + SMMU_SMRX_NS(r->smr_first + i), SMMU_SMR_BYPASS);
++	dss_wr(k, k->mctl + MCTL_CTL_MUTEX_RCH(ch), 1);
++
++	dss_wr(k, r->dma + DMA_OFT_X0, 0);
++	dss_wr(k, r->dma + DMA_OFT_Y0, 0);
++	dss_wr(k, r->dma + DMA_OFT_X1, (ax1 - ax0) / 4 - 1);
++	dss_wr(k, r->dma + DMA_OFT_Y1, h - 1);
++	dss_wr(k, r->dma + DMA_MASK0, 0);
++	dss_wr(k, r->dma + DMA_MASK1, 0);
++	dss_wr(k, r->dma + DMA_STRETCH_SIZE_VRT, h - 1);
++	dss_wr(k, r->dma + DMA_CTRL, DMA_CTRL_FMT(fmt->dma_fmt));
++	dss_wr(k, r->dma + DMA_TILE_SCRAM, 0);
++	dss_wr(k, r->dma + DMA_DATA_ADDR0, lower_32_bits(addr));
++	dss_wr(k, r->dma + DMA_STRIDE0, pitch / 16);
++	dss_wr(k, r->dma + DMA_STRETCH_STRIDE0, 0);
++	dss_wr(k, r->dma + DMA_BUF_BASE + DMA_BUF_CTRL, k->rch_buf_ctrl);
++	dss_wr(k, r->dma + DMA_CH_CTL, k->rch_ctl | CH_CTL_EN);
++
++	dss_wr(k, r->dma + DFC_BASE + DFC_DISP_SIZE, ((ax1 - ax0 - 1) << 16) | (h - 1));
++	dss_wr(k, r->dma + DFC_BASE + DFC_PIX_IN_NUM, 0);
++	kirin_dfc_write_format(k, ch, fmt);
++	dss_wr(k, r->dma + DFC_BASE + DFC_CLIP_CTL_HRZ, (clip_l << 16) | clip_r);
++	dss_wr(k, r->dma + DFC_BASE + DFC_CLIP_CTL_VRZ, 0);
++	dss_wr(k, r->dma + DFC_BASE + DFC_CTL_CLIP_EN, 1);
++	dss_wr(k, r->dma + DFC_BASE + DFC_ICG_MODULE, 1);
++	dss_wr(k, r->dma + DFC_BASE + DFC_DITHER_ENABLE, 0);
++	dss_wr(k, r->dma + DFC_BASE + DFC_PADDING_CTL, 0);
++	dss_wr(k, r->dma + DFC_BASE + DFC_BITEXT_CTL, k->rch_bitext);
++
++	i = k->ovl + OV_LAYER(layer);
++	dss_wr(k, i + OV_LAYER_POS, (dy << 16) | dx);
++	dss_wr(k, i + OV_LAYER_SIZE, ((dy + h - 1) << 16) | (dx + w - 1));
++	dss_wr(k, i + OV_LAYER_PATTERN_RGB, 0);
++	dss_wr(k, i + OV_LAYER_ALPHA_MODE, alpha);
++	dss_wr(k, i + OV_LAYER_ALPHA_A, OV_ALPHA_A_OPAQUE);
++	dss_wr(k, i + OV_LAYER_PSPOS, (dy << 16) | dx);
++	dss_wr(k, i + OV_LAYER_PEPOS, ((dy + h - 1) << 16) | (dx + w - 1));
++	dss_wr(k, i + OV_LAYER_CFG, 1);
++
++	if (!k->dp_pipe) {	/* OV1 selectors keep 4.19's "no layer mapped" value */
++		sel = dss_rd(k, DSS_MCTL_SYS + MCTL_RCH_OV0_SEL);
++		sel &= ~(0xf << (4 * (layer + 1)));
++		sel |= ch << (4 * (layer + 1));
++		dss_wr(k, DSS_MCTL_SYS + MCTL_RCH_OV0_SEL, sel);
++	}
++	dss_wr(k, DSS_MCTL_SYS + MCTL_RCH_STARTY(ch), dy | (8 << 16));
++	dss_wr(k, DSS_MCTL_SYS + MCTL_RCH_OV_OEN(ch), k->ov_oen);
++	dss_wr(k, DSS_MCTL_SYS + MCTL_RCH_FLUSH_EN(ch), 1);
++	dss_wr(k, DSS_MCTL_SYS + MCTL_OV0_FLUSH_EN, 0xd);
++}
++
++static void kirin_cursor_program(struct kirin_dss *k, dma_addr_t addr, u32 pitch,
++				 const struct kirin_format *fmt, u32 sx, u32 w,
++				 u32 h, u32 dx, u32 dy, u32 alpha)
++{
++	kirin_layer_program(k, k->cursor_ch, k->cursor_layer, addr, pitch, fmt,
++			    sx, w, h, dx, dy, alpha);
++}
++
++#define KIRIN_CURSOR_BLANK	16	/* 16x16 transparent ARGB8888 */
++
++static void kirin_cursor_hide(struct kirin_dss *k)
++{
++	kirin_cursor_program(k, k->cursor_blank_dma, KIRIN_CURSOR_BLANK * 4,
++			     kirin_find_format(DRM_FORMAT_ARGB8888), 0,
++			     KIRIN_CURSOR_BLANK, KIRIN_CURSOR_BLANK, 0, 0,
++			     OV_ALPHA_PREMULT_OVER);
++}
++
++static void kirin_cursor_atomic_update(struct drm_plane *plane,
++				       struct drm_atomic_state *state)
++{
++	struct kirin_dss *k = to_kirin(plane->dev);
++	struct drm_plane_state *new = drm_atomic_get_new_plane_state(state, plane);
++	struct drm_framebuffer *fb = new->fb;
++	const struct kirin_format *fmt;
++	u32 sx, sy, alpha;
++	dma_addr_t addr;
++
++	if (!k->hw_on)
++		return;
++	if (!new->visible || !fb) {
++		kirin_cursor_hide(k);
++		return;
++	}
++
++	fmt = kirin_find_format(fb->format->format);
++	sx = new->src.x1 >> 16;
++	sy = new->src.y1 >> 16;
++	/* new->src is the source rectangle after clipping to the CRTC */
++	addr = drm_fb_dma_get_gem_obj(fb, 0)->dma_addr + fb->offsets[0] +
++	       sy * fb->pitches[0];
++	alpha = fmt->alpha && new->pixel_blend_mode != DRM_MODE_BLEND_PIXEL_NONE ?
++		OV_ALPHA_PREMULT_OVER : OV_ALPHA_OPAQUE;
++
++	kirin_cursor_program(k, addr, fb->pitches[0], fmt, sx,
++			     drm_rect_width(&new->dst), drm_rect_height(&new->dst),
++			     new->dst.x1, new->dst.y1, alpha);
++}
++
++static void kirin_cursor_atomic_disable(struct drm_plane *plane,
++					struct drm_atomic_state *state)
++{
++	struct kirin_dss *k = to_kirin(plane->dev);
++
++	if (k->hw_on)
++		kirin_cursor_hide(k);
++}
++
++static const struct drm_plane_helper_funcs kirin_cursor_helper_funcs = {
++	.atomic_check = kirin_cursor_atomic_check,
++	.atomic_update = kirin_cursor_atomic_update,
++	.atomic_disable = kirin_cursor_atomic_disable,
++};
++
++/* ------------------------------------------------------------------------ */
++/* CRTC */
++
++static void kirin_dp_irq_init(struct kirin_dss *k)
++{
++	/* match vendor dpe_interrupt_clear/unmask for the DP pipe */
++	dss_wr(k, DSS_GLB + GLB_DP_INT_CLR, ~0u);
++	dss_wr(k, DSS_DP_LDI0 + DP_LDI_INTS, ~0u);
++	dss_wr(k, DSS_GLB + GLB_DP_INT_MSK, 0xf7ff7fff);
++	dss_wr(k, DSS_DP_LDI0 + DP_LDI_INT_MSK,
++	       ~(u32)(DP_LDI_INT_UNFLOW | DP_LDI_INT_VSYNC));
++}
++
++static void kirin_irq_mask(struct kirin_dss *k, u32 bits, bool mask)
++{
++	unsigned long flags;
++	u32 v;
++
++	spin_lock_irqsave(&k->irq_lock, flags);
++	if (k->hw_on) {
++		if (k->dp_pipe) {
++			v = dss_rd(k, DSS_DP_LDI0 + DP_LDI_INT_MSK);
++			v = mask ? v | bits : v & ~bits;
++			dss_wr(k, DSS_DP_LDI0 + DP_LDI_INT_MSK, v);
++		} else {
++			v = dsi_rd(k, MIPI_LDI_CPU_ITF_INT_MSK);
++			v = mask ? v | bits : v & ~bits;
++			dsi_wr(k, MIPI_LDI_CPU_ITF_INT_MSK, v);
++		}
++	}
++	spin_unlock_irqrestore(&k->irq_lock, flags);
++}
++
++static int kirin_crtc_enable_vblank(struct drm_crtc *crtc)
++{
++	struct kirin_dss *k = to_kirin(crtc->dev);
++
++	if (k->dp_pipe)
++		WRITE_ONCE(k->vblank_enabled, true);
++	kirin_irq_mask(k, LDI_INT_VSYNC, false);
++	return 0;
++}
++
++static void kirin_crtc_disable_vblank(struct drm_crtc *crtc)
++{
++	struct kirin_dss *k = to_kirin(crtc->dev);
++
++	if (k->dp_pipe) {
++		WRITE_ONCE(k->vblank_enabled, false);
++		/* keep VSYNC unmasked: the blitter is driven by DP vblank */
++		return;
++	}
++	kirin_irq_mask(k, LDI_INT_VSYNC, true);
++}
++
++static int kirin_crtc_atomic_check(struct drm_crtc *crtc,
++				   struct drm_atomic_state *state)
++{
++	struct drm_crtc_state *cs = drm_atomic_get_new_crtc_state(state, crtc);
++	struct kirin_dss *k = to_kirin(crtc->dev);
++
++	if (!cs->enable)
++		return 0;
++	drm_dbg_kms(&k->drm, "AC crtc: out_dp=%d mode=%dx%d fw=%dx%d pmask=0x%x\n",
++		    k->output_dp, cs->mode.hdisplay, cs->mode.vdisplay,
++		    k->fw_mode.hdisplay, k->fw_mode.vdisplay, cs->plane_mask);
++	if (k->output_dp) {
++		if (cs->mode.hdisplay == 0 || cs->mode.vdisplay == 0)
++			return -EINVAL;
++	} else if (!drm_mode_equal(&cs->mode, &k->fw_mode)) {
++		/* one mode: the panel's */
++		return -EINVAL;
++	}
++	/* the primary layer is never switched off while scanning out */
++	if (!(cs->plane_mask & drm_plane_mask(crtc->primary)))
++		return -EINVAL;
++	return 0;
++}
++
++/*
++ * Power the display chain up from reset, in the vendor's order: DSS (CRTC
++ * enable), bridge and panel supplies (bridge pre-enable), DSI link (encoder
++ * enable), eDP link training and stream (bridge enable). The LDI starts in
++ * the flush that programs the first frame, the backlight a few frames later.
++ */
++static void kirin_pipe_on(struct kirin_dss *k, const struct drm_display_mode *m)
++{
++	ktime_t t0 = ktime_get();
++	int ret;
++
++	mutex_lock(&k->hw_lock);
++	drm_info(&k->drm, "display on (from off level %d)\n", k->off_level);
++	ret = kirin_dss_power_on(k, k->off_level);
++	if (ret)
++		goto out;
++	kirin_dss_hw_init(k, m);
++	if (k->output_dp) {
++		/*
++		 * The DP path does not use the LDI embedded in the DSI0 block:
++		 * kirin_dss_hw_init() programmed the DP LDI at 0x7e000 instead,
++		 * and it is started by the first plane flush (k->ldi_pending).
++		 */
++		kirin_dp_ldi_disable(k);
++	} else {
++		kirin_edp_power_on(k);
++		ret = kirin_dsi_on(k, m);
++		if (ret) {
++			kirin_edp_power_off(k);
++			kirin_dss_power_off(k, k->off_level);
++			goto out;
++		}
++		kirin_edp_enable(k);
++		kirin_edp_read_edid(k);		/* cold start: not read at probe */
++	}
++
++	if (k->dp_pipe) {
++		kirin_dp_irq_init(k);
++	} else {
++		dsi_wr(k, MIPI_LDI_CPU_ITF_INTS, ~0u);
++		dsi_wr(k, MIPI_LDI_CPU_ITF_INT_MSK,
++		       ~(u32)LDI_INT_UNFLOW);
++	}
++	k->hw_on = true;
++	k->fw_pipeline = false;
++	k->primary_setup = false;
++	k->ldi_pending = true;
++	k->power_cycles++;
++	enable_irq(k->irq);
++out:
++	mutex_unlock(&k->hw_lock);
++	if (ret)
++		drm_err(&k->drm, "display power-up failed: %d\n", ret);
++	else
++		drm_info(&k->drm, "display on after %lld ms\n", ktime_ms_delta(ktime_get(), t0));
++}
++
++/*
++ * The reverse, as the vendor's bridge disable, encoder disable, bridge
++ * post-disable and CRTC disable: backlight, eDP stream, LDI and D-PHY, panel
++ * and bridge supplies, DSS clocks and power domains.
++ */
++static void kirin_pipe_off(struct kirin_dss *k, int level)
++{
++	kirin_backlight_off(k);
++	msleep(200);	/* vendor: backlight off to video off */
++
++	mutex_lock(&k->hw_lock);
++	drm_info(&k->drm, "display off (level %d)\n", level);
++	disable_irq(k->irq);
++	cancel_work_sync(&k->recover_work);
++	kirin_edp_disable(k);
++	kirin_dsi_off(k);
++	kirin_edp_power_off(k);
++	spin_lock_irq(&k->irq_lock);
++	k->hw_on = false;
++	spin_unlock_irq(&k->irq_lock);
++	kirin_dss_power_off(k, level);
++	k->off_level = level;
++	k->ldi_pending = false;
++	k->primary_setup = false;
++	mutex_unlock(&k->hw_lock);
++	drm_info(&k->drm, "display off done\n");
++}
++
++static void kirin_crtc_atomic_enable(struct drm_crtc *crtc,
++				     struct drm_atomic_state *state)
++{
++	struct kirin_dss *k = to_kirin(crtc->dev);
++	const struct drm_display_mode *m = &crtc->state->adjusted_mode;
++	unsigned long flags;
++
++	if (!k->hw_on)
++		kirin_pipe_on(k, m);
++
++	if (k->dp_pipe && k->scan_dfc_valid) {
++		kirin_mutex_lock(k);
++		kirin_dp_dfc_force_reprogram(k);
++		kirin_mutex_unlock(k);
++	}
++
++	spin_lock_irqsave(&k->irq_lock, flags);
++	k->frame_ns = m->clock ? div_u64((u64)m->htotal * m->vtotal * USEC_PER_SEC,
++					 m->clock) : 0;
++	k->vbl_est = 0;
++	spin_unlock_irqrestore(&k->irq_lock, flags);
++
++	drm_crtc_vblank_on(crtc);
++}
++
++static void kirin_crtc_atomic_disable(struct drm_crtc *crtc,
++				      struct drm_atomic_state *state)
++{
++	struct kirin_dss *k = to_kirin(crtc->dev);
++	int level = clamp(READ_ONCE(power_off), KIRIN_OFF_NONE, KIRIN_OFF_ALL);
++
++	if (k->dp_pipe) {
++		struct drm_framebuffer *old;
++		unsigned long flags;
++
++		WRITE_ONCE(k->vblank_enabled, false);
++		cancel_delayed_work_sync(&k->blit_work);
++		spin_lock_irqsave(&k->pinned_lock, flags);
++		old = k->pinned_fb;
++		k->pinned_fb = NULL;
++		spin_unlock_irqrestore(&k->pinned_lock, flags);
++		if (old)
++			drm_framebuffer_put(old);
++		cancel_delayed_work_sync(&k->blit_work);
++	}
++	/*
++	 * The DP pipeline is UEFI's: the overlay registers are secure-only, so
++	 * powering the DSS domain down would lose them for good.
++	 */
++	if (k->dp_pipe)
++		level = KIRIN_OFF_NONE;
++
++	/* the UEFI framebuffer is only there to go back to until the first power cycle */
++	if (level == KIRIN_OFF_NONE && !k->fw_pipeline)
++		level = KIRIN_OFF_PANEL;
++
++	if (level != KIRIN_OFF_NONE) {
++		drm_crtc_vblank_off(crtc);
++		if (k->hw_on)
++			kirin_pipe_off(k, level);
++	} else if (k->hw_on) {
++		/*
++		 * Leave the pipeline running, but stop fetching from buffers
++		 * that may be freed after this commit. (Hiding the OV layer
++		 * instead led to LDI underflows.)
++		 */
++		if (cursor_plane) {
++			kirin_mutex_lock(k);
++			kirin_cursor_hide(k);
++			kirin_mutex_unlock(k);
++		}
++		/*
++		 * The DP path keeps the UEFI pipeline: restoring the firmware
++		 * framebuffer here would drop the picture whenever the DRM client
++		 * cycles the CRTC during startup.
++		 */
++		if (!k->dp_pipe) {
++			kirin_rch_restore_fw(k);
++			drm_crtc_wait_one_vblank(crtc);
++		}
++		drm_crtc_vblank_off(crtc);
++	} else {
++		drm_crtc_vblank_off(crtc);
++	}
++
++	spin_lock_irq(&crtc->dev->event_lock);
++	if (crtc->state->event) {
++		drm_crtc_send_vblank_event(crtc, crtc->state->event);
++		crtc->state->event = NULL;
++	}
++	spin_unlock_irq(&crtc->dev->event_lock);
++}
++
++static void kirin_crtc_atomic_begin(struct drm_crtc *crtc,
++				    struct drm_atomic_state *state)
++{
++	struct kirin_dss *k = to_kirin(crtc->dev);
++
++	/* the DP path never reprograms RCH2/OVL: leave the MCTL mutex alone */
++	if (k->hw_on && !k->dp_pipe)
++		kirin_mutex_lock(k);
++}
++
++/* frame statistics: how many vblanks between consecutive new primary frames */
++static void kirin_count_flip(struct kirin_dss *k, struct drm_crtc *crtc,
++			     struct drm_atomic_state *state)
++{
++	struct drm_plane_state *old, *new;
++	u32 vstate;
++	u64 vbl;
++
++	new = drm_atomic_get_new_plane_state(state, crtc->primary);
++	old = drm_atomic_get_old_plane_state(state, crtc->primary);
++	if (!new || !new->fb || (old && old->fb == new->fb))
++		return;
++
++	vstate = dsi_rd(k, MIPI_LDI_VSTATE) & LDI_VSTATE_MASK;
++	if (vstate & (LDI_VSTATE_VFP | LDI_VSTATE_VSW | LDI_VSTATE_VBP))
++		k->flush_in_blank++;
++
++	vbl = drm_crtc_vblank_count(crtc);
++	if (k->flips && vbl > k->last_flip_vbl)
++		k->flip_gap[min_t(u64, vbl - k->last_flip_vbl, 4) - 1]++;
++	k->last_flip_vbl = vbl;
++	k->flips++;
++
++	l410_perf_frame();
++}
++
++static bool kirin_commit_needs_vblank(struct drm_atomic_state *state)
++{
++	struct drm_crtc *crtc;
++	struct drm_crtc_state *old_crtc_state, *new_crtc_state;
++	struct drm_plane *plane;
++	struct drm_plane_state *old_plane_state, *new_plane_state;
++	int i;
++
++	for_each_oldnew_crtc_in_state(state, crtc, old_crtc_state, new_crtc_state, i) {
++		if (drm_atomic_crtc_needs_modeset(new_crtc_state))
++			return true;
++	}
++
++	for_each_oldnew_plane_in_state(state, plane, old_plane_state, new_plane_state, i) {
++		if (old_plane_state->fb != new_plane_state->fb ||
++		    old_plane_state->crtc != new_plane_state->crtc)
++			return true;
++	}
++
++	return false;
++}
++
++static void kirin_crtc_atomic_flush(struct drm_crtc *crtc,
++				    struct drm_atomic_state *state)
++{
++	struct kirin_dss *k = to_kirin(crtc->dev);
++	struct drm_pending_vblank_event *event = crtc->state->event;
++	bool hw_on = k->hw_on;
++
++	if (hw_on) {
++		if (!k->dp_pipe)
++			kirin_mutex_unlock(k);
++		if (k->ldi_pending) {
++			/* first frame after power-up is programmed: start scanning out */
++			k->ldi_pending = false;
++			if (k->dp_pipe)
++				kirin_dp_ldi_enable(k);
++			else
++				kirin_ldi_enable(k);
++			kirin_backlight_on_later(k, 50);
++		} else {
++			kirin_count_flip(k, crtc, state);
++		}
++	}
++
++	if (event) {
++		crtc->state->event = NULL;
++		spin_lock_irq(&crtc->dev->event_lock);
++		if (hw_on && crtc->state->active &&
++		    (event->base.file_priv || kirin_commit_needs_vblank(state)) &&
++		    drm_crtc_vblank_get(crtc) == 0)
++			drm_crtc_arm_vblank_event(crtc, event);
++		else
++			drm_crtc_send_vblank_event(crtc, event);
++		spin_unlock_irq(&crtc->dev->event_lock);
++	}
++}
++
++static const struct drm_crtc_helper_funcs kirin_crtc_helper_funcs = {
++	.atomic_check = kirin_crtc_atomic_check,
++	.atomic_begin = kirin_crtc_atomic_begin,
++	.atomic_flush = kirin_crtc_atomic_flush,
++	.atomic_enable = kirin_crtc_atomic_enable,
++	.atomic_disable = kirin_crtc_atomic_disable,
++};
++
++/*
++ * vblank timestamps
++ *
++ * The DSS has no readable scanline counter, so the timestamps are taken in
++ * the vsync interrupt, which runs on a little core that may be in a cluster
++ * power-down state. The latency only ever adds to the real time, so track
++ * the vblank phase as the earliest arrival: extrapolate by one frame and pull
++ * towards later arrivals only slowly (drift); an earlier arrival or a jump
++ * resynchronises. Compositors schedule their frames from these timestamps.
++ */
++static void kirin_vblank_filter(struct kirin_dss *k, ktime_t raw)
++{
++	s64 err;
++	ktime_t pred;
++
++	spin_lock(&k->irq_lock);
++	pred = ktime_add_ns(k->vbl_est, k->frame_ns);
++	err = ktime_to_ns(ktime_sub(raw, pred));
++	if (!k->frame_ns || !vblank_filter || !k->vbl_est ||
++	    err < 0 || err > NSEC_PER_MSEC)
++		k->vbl_est = raw;
++	else
++		k->vbl_est = ktime_add_ns(pred, err / 16);
++	k->vbl_raw = raw;
++	spin_unlock(&k->irq_lock);
++}
++
++static bool kirin_crtc_get_vblank_timestamp(struct drm_crtc *crtc, int *max_error,
++					    ktime_t *vblank_time, bool in_vblank_irq)
++{
++	struct kirin_dss *k = to_kirin(crtc->dev);
++	unsigned long flags;
++	ktime_t est, now;
++	u64 frame_ns;
++
++	spin_lock_irqsave(&k->irq_lock, flags);
++	est = k->vbl_est;
++	frame_ns = k->frame_ns;
++	spin_unlock_irqrestore(&k->irq_lock, flags);
++
++	if (!est || !frame_ns)
++		return false;
++
++	if (!in_vblank_irq) {
++		/* the last vblank before now, extrapolated from the phase */
++		now = ktime_get();
++		if (ktime_after(now, est))
++			est = ktime_add_ns(est, div64_u64(ktime_to_ns(ktime_sub(now, est)),
++							  frame_ns) * frame_ns);
++	}
++	*vblank_time = est;
++	return true;
++}
++
++static const struct drm_crtc_funcs kirin_crtc_funcs = {
++	.reset = drm_atomic_helper_crtc_reset,
++	.set_config = drm_atomic_helper_set_config,
++	.page_flip = drm_atomic_helper_page_flip,
++	.atomic_duplicate_state = drm_atomic_helper_crtc_duplicate_state,
++	.atomic_destroy_state = drm_atomic_helper_crtc_destroy_state,
++	.enable_vblank = kirin_crtc_enable_vblank,
++	.disable_vblank = kirin_crtc_disable_vblank,
++	.get_vblank_timestamp = kirin_crtc_get_vblank_timestamp,
++};
++
++static irqreturn_t kirin_dss_irq(int irq, void *data)
++{
++	struct kirin_dss *k = data;
++	ktime_t now = ktime_get();
++	u32 ints, msk;
++
++	if (k->dp_pipe) {
++		u32 raw, glb;
++
++		glb = dss_rd(k, DSS_GLB + GLB_DP_INTS);
++		if (glb)
++			dss_wr(k, DSS_GLB + GLB_DP_INTS, glb);
++		raw = dss_rd(k, DSS_DP_LDI0 + DP_LDI_INTS);
++		if (raw)
++			dss_wr(k, DSS_DP_LDI0 + DP_LDI_INTS, raw);
++		if (!raw && !glb)
++			return IRQ_NONE;
++		msk = dss_rd(k, DSS_DP_LDI0 + DP_LDI_INT_MSK);
++		ints = raw & ~msk;
++
++		if (ints & DP_LDI_INT_VSYNC) {
++			kirin_vblank_filter(k, now);
++			if (READ_ONCE(k->vblank_enabled))
++				drm_crtc_handle_vblank(&k->crtc);
++			atomic64_inc(&k->blit_seq);
++			wake_up_interruptible(&k->blit_wait);
++		}
++		if (ints & DP_LDI_INT_UNFLOW) {
++			spin_lock(&k->irq_lock);
++			dss_wr(k, DSS_DP_LDI0 + DP_LDI_INT_MSK,
++			       dss_rd(k, DSS_DP_LDI0 + DP_LDI_INT_MSK) |
++			       DP_LDI_INT_UNFLOW);
++			spin_unlock(&k->irq_lock);
++			k->underflows++;
++		}
++		return IRQ_HANDLED;
++	}
++
++	ints = dsi_rd(k, MIPI_LDI_CPU_ITF_INTS);
++	dsi_wr(k, MIPI_LDI_CPU_ITF_INTS, ints);
++	msk = dsi_rd(k, MIPI_LDI_CPU_ITF_INT_MSK);
++	ints &= ~msk;
++	if (!ints)
++		return IRQ_NONE;
++
++	if (ints & LDI_INT_VSYNC) {
++		kirin_vblank_filter(k, now);
++		drm_crtc_handle_vblank(&k->crtc);
++	}
++	if (ints & LDI_INT_UNFLOW) {
++		/*
++		 * The underflow status stays set until the pipeline is reset:
++		 * mask it, stop the LDI and recover from process context.
++		 */
++		spin_lock(&k->irq_lock);
++		dsi_wr(k, MIPI_LDI_CPU_ITF_INT_MSK,
++		       dsi_rd(k, MIPI_LDI_CPU_ITF_INT_MSK) | LDI_INT_UNFLOW);
++		spin_unlock(&k->irq_lock);
++		k->underflows++;
++		schedule_work(&k->recover_work);
++	}
++	return IRQ_HANDLED;
++}
++
++/*
++ * LDI underflow recovery, as the vendor driver does it: clear the MCTL,
++ * wait for the D-PHY lanes to reach stop state, cycle the DSI host and
++ * restart the LDI.
++ */
++static void kirin_recover_work(struct work_struct *work)
++{
++	struct kirin_dss *k = container_of(work, struct kirin_dss, recover_work);
++	u32 v;
++	int ret;
++
++	if (k->dp_pipe)
++		return;		/* DSI-side recovery, meaningless for the DP LDI */
++
++	drm_err(&k->drm, "LDI underflow #%u, recovering\n", k->underflows);
++	kirin_dump_block(k, "RCH_DMA", kirin_rch[k->ch].dma, 0xe0);
++	kirin_dump_block(k, "OVL0", DSS_OVL0, 0x60);
++	kirin_dump_block(k, "MCTL_CTL0", DSS_MCTL_CTL0, 0x70);
++
++	dsi_wr(k, MIPI_LDI_CTRL, dsi_rd(k, MIPI_LDI_CTRL) & ~LDI_EN);
++
++	dss_wr(k, DSS_MCTL_CTL0 + MCTL_CTL_CLEAR, 1);
++	ret = readl_poll_timeout(k->base + DSS_MCTL_CTL0 + MCTL_CTL_STATUS, v,
++				 !(v & BIT(4)), 1, 1000);
++	if (ret)
++		drm_err(&k->drm, "MCTL clear timeout, status %#x\n", v);
++
++	/* request stop state on all four lanes, wait for it */
++	dsi_wr(k, DSI_DPHYTX_CTRL, BIT(0) | (BIT(0) << 3));
++	ret = readl_poll_timeout(k->base + DSS_DSI0 + DSI_DPHYTX_TRSTOP_FLAG, v,
++				 v & BIT(0), 2, 1000);
++	dsi_wr(k, DSI_DPHYTX_CTRL, 0);
++	if (ret)
++		drm_err(&k->drm, "D-PHY stop state timeout\n");
++
++	dsi_wr(k, DSI_PWR_UP, 0);
++	udelay(5);
++	dsi_wr(k, DSI_PWR_UP, 1);
++
++	dsi_wr(k, MIPI_LDI_CTRL, dsi_rd(k, MIPI_LDI_CTRL) | LDI_EN);
++
++	msleep(50);
++	dsi_wr(k, MIPI_LDI_CPU_ITF_INTS, LDI_INT_UNFLOW);
++	if (k->underflows < 50)
++		kirin_irq_mask(k, LDI_INT_UNFLOW, false);
++	else
++		drm_err(&k->drm, "too many underflows, leaving the interrupt masked\n");
++}
++
++/* ------------------------------------------------------------------------ */
++/* connector: the panel as UEFI left it */
++
++static int kirin_connector_get_modes(struct drm_connector *connector)
++{
++	struct kirin_dss *k = to_kirin(connector->dev);
++	const struct drm_edid *edid = READ_ONCE(k->edid);
++	struct drm_display_mode *mode;
++
++	/* size and identity from the panel's EDID, the mode from the running pipeline */
++	if (edid)
++		drm_edid_connector_update(connector, edid);
++	mode = drm_mode_duplicate(connector->dev, &k->fw_mode);
++	if (!mode)
++		return 0;
++	drm_mode_probed_add(connector, mode);
++	return 1;
++}
++
++static const struct drm_connector_helper_funcs kirin_connector_helper_funcs = {
++	.get_modes = kirin_connector_get_modes,
++};
++
++static const struct drm_connector_funcs kirin_connector_funcs = {
++	.reset = drm_atomic_helper_connector_reset,
++	.fill_modes = drm_helper_probe_single_connector_modes,
++	.atomic_duplicate_state = drm_atomic_helper_connector_duplicate_state,
++	.atomic_destroy_state = drm_atomic_helper_connector_destroy_state,
++};
++
++static const struct drm_encoder_funcs kirin_encoder_funcs = {
++};
++
++/* ------------------------------------------------------------------------ */
++/* self test: prove that the scanout follows our buffers */
++
++/* CRC units: GLB LDI0, DBG OV0, DISP_CH0 and the DSI0 debug CRC */
++static void kirin_crc_enable(struct kirin_dss *k)
++{
++	/* frame counts first (0 may mean "never"), then the enables */
++	dss_wr(k, DSS_GLB + 0x410, 1);
++	dss_wr(k, 0x11018, 1);
++	dss_wr(k, DSS_DISP_CH0 + 0x34, 1);
++	dss_wr(k, DSS_GLB + 0x40c, 1);
++	dss_wr(k, 0x1100c, 1);
++	dss_wr(k, DSS_DISP_CH0 + 0x30, 1);
++	dsi_wr(k, 0x1a4, 1);
++}
++
++static void kirin_crc_snapshot(struct kirin_dss *k, const char *what)
++{
++	drm_info(&k->drm, "selftest %s: crc glb %08x/%u dbg %08x/%u dispch %08x/%u dsi %08x ctl %#x, dma addr %08x, ldi ints %#x, rch dbg ints %#x\n",
++		 what,
++		 dss_rd(k, DSS_GLB + 0x404), dss_rd(k, DSS_GLB + 0x410),
++		 dss_rd(k, 0x11000), dss_rd(k, 0x11018),
++		 dss_rd(k, DSS_DISP_CH0 + 0x38), dss_rd(k, DSS_DISP_CH0 + 0x34),
++		 dsi_rd(k, 0x1a8), dsi_rd(k, 0x1a4),
++		 dss_rd(k, kirin_rch[k->ch].dma + DMA_DATA_ADDR0),
++		 dsi_rd(k, MIPI_LDI_CPU_ITF_INTS),
++		 dss_rd(k, 0x11254 + 8 * k->ch));
++}
++
++static void kirin_selftest(struct kirin_dss *k)
++{
++	static const u32 colors[] = { 0x00ff0000, 0x000000ff, 0x00ff0000 };
++	const struct drm_display_mode *m = &k->fw_mode;
++	u32 pitch = ALIGN(m->hdisplay * 4, 64);
++	size_t size = (size_t)pitch * m->vdisplay;
++	dma_addr_t dma;
++	u32 *buf;
++	unsigned int i, x, y;
++
++	buf = dma_alloc_wc(k->drm.dev, size, &dma, GFP_KERNEL);
++	if (!buf) {
++		drm_warn(&k->drm, "selftest: no memory\n");
++		return;
++	}
++
++	kirin_crc_enable(k);
++	msleep(50);
++	kirin_crc_snapshot(k, "firmware fb");
++
++	for (i = 0; i < ARRAY_SIZE(colors); i++) {
++		char what[32];
++
++		for (y = 0; y < m->vdisplay; y++)
++			for (x = 0; x < m->hdisplay; x++)
++				buf[y * pitch / 4 + x] =
++					(x < 64 && y < 64) ? 0x00ffffff : colors[i];
++		wmb();
++		kirin_mutex_lock(k);
++		kirin_rch_update(k, dma, pitch, kirin_find_format(DRM_FORMAT_XRGB8888));
++		kirin_mutex_unlock(k);
++		msleep(100);
++		snprintf(what, sizeof(what), "color %06x", colors[i]);
++		kirin_crc_snapshot(k, what);
++		msleep(50);
++		kirin_crc_snapshot(k, what);
++	}
++
++	/* back to the firmware framebuffer until DRM clients take over */
++	kirin_rch_restore_fw(k);
++	msleep(50);
++	kirin_crc_snapshot(k, "firmware fb again");
++
++	dma_free_wc(k->drm.dev, size, buf, dma);
++}
++
++static int kirin_state_show(struct seq_file *m, void *arg)
++{
++	struct drm_debugfs_entry *entry = m->private;
++	struct kirin_dss *k = to_kirin(entry->dev);
++	const struct kirin_rch *r = &kirin_rch[k->ch];
++	u32 l = k->ovl + OV_LAYER(k->layer);
++
++	mutex_lock(&k->hw_lock);
++	seq_printf(m, "power %s%s, power-ups %lu, eDP link failures %lu\n",
++		   k->hw_on ? "on" : "off", k->fw_pipeline ? " (UEFI pipeline)" : "",
++		   k->power_cycles, k->link_failures);
++	seq_printf(m, "rch %u layer %u underflows %u vblanks %llu\n", k->ch,
++		   k->layer, k->underflows, drm_crtc_vblank_count(&k->crtc));
++	seq_printf(m, "blits %llu src %pad px %#x -> dst %#x dram %#x\n",
++		   k->blit_count, &k->last_src_dma, k->last_src_px,
++		   k->last_dst_px, k->last_dram_px);
++	if (!k->hw_on)
++		goto out;
++	seq_printf(m, "dma addr %08x stride %u ctrl %#x ch_ctl %#x oft %u,%u-%u,%u\n",
++		   dss_rd(k, r->dma + DMA_DATA_ADDR0), dss_rd(k, r->dma + DMA_STRIDE0) * 16,
++		   dss_rd(k, r->dma + DMA_CTRL), dss_rd(k, r->dma + DMA_CH_CTL),
++		   dss_rd(k, r->dma + DMA_OFT_X0), dss_rd(k, r->dma + DMA_OFT_Y0),
++		   dss_rd(k, r->dma + DMA_OFT_X1), dss_rd(k, r->dma + DMA_OFT_Y1));
++	seq_printf(m, "dfc size %#x fmt %#x clip %#x/%#x\n",
++		   dss_rd(k, r->dma + DFC_BASE + DFC_DISP_SIZE),
++		   dss_rd(k, r->dma + DFC_BASE + DFC_DISP_FMT),
++		   dss_rd(k, r->dma + DFC_BASE + DFC_CLIP_CTL_HRZ),
++		   dss_rd(k, r->dma + DFC_BASE + DFC_CTL_CLIP_EN));
++	seq_printf(m, "ov size %#x gcfg %#x layer pos %#x size %#x alpha %#x cfg %#x\n",
++		   dss_rd(k, k->ovl + OV_SIZE), dss_rd(k, k->ovl + OV_GCFG),
++		   dss_rd(k, l + OV_LAYER_POS), dss_rd(k, l + OV_LAYER_SIZE),
++		   dss_rd(k, l + OV_LAYER_ALPHA_MODE), dss_rd(k, l + OV_LAYER_CFG));
++	seq_printf(m, "mctl sel %#x oen %#x mutex %#x flush_status %#x status %#x\n",
++		   dss_rd(k, DSS_MCTL_SYS + MCTL_RCH_OV0_SEL),
++		   dss_rd(k, DSS_MCTL_SYS + MCTL_RCH_OV_OEN(k->ch)),
++		   dss_rd(k, k->mctl + MCTL_CTL_MUTEX),
++		   dss_rd(k, k->mctl + MCTL_CTL_FLUSH_STATUS),
++		   dss_rd(k, k->mctl + MCTL_CTL_STATUS));
++	seq_printf(m, "ldi ctrl %#x ints %#x msk %#x smmu scr %#x smr %#x\n",
++		   dsi_rd(k, MIPI_LDI_CTRL), dsi_rd(k, MIPI_LDI_CPU_ITF_INTS),
++		   dsi_rd(k, MIPI_LDI_CPU_ITF_INT_MSK), dss_rd(k, DSS_SMMU + SMMU_SCR),
++		   dss_rd(k, DSS_SMMU + SMMU_SMRX_NS(r->smr_first)));
++	if (k->dp_pipe)
++		seq_printf(m, "dp ldi ints %#x msk %#x, dbuf %d ch %u flips %llu\n",
++			   dss_rd(k, DSS_DP_LDI0 + DP_LDI_INTS),
++			   dss_rd(k, DSS_DP_LDI0 + DP_LDI_INT_MSK),
++			   k->dp_dbuf, k->dbuf_ch, k->dbuf_flips);
++	seq_printf(m, "crc glb %08x dbg %08x dispch %08x dsi %08x\n",
++		   dss_rd(k, DSS_GLB + 0x404), dss_rd(k, 0x11000),
++		   dss_rd(k, DSS_DISP_CH0 + 0x38), dsi_rd(k, 0x1a8));
++out:
++	mutex_unlock(&k->hw_lock);
++	return 0;
++}
++
++static void kirin_report_work(struct work_struct *work)
++{
++	struct kirin_dss *k = container_of(work, struct kirin_dss,
++					   report_work.work);
++	static int runs;
++
++	mutex_lock(&k->hw_lock);
++	if (k->hw_on)
++		kirin_crc_snapshot(k, "report");
++	mutex_unlock(&k->hw_lock);
++	drm_info(&k->drm, "report: vblanks %llu underflows %u\n",
++		 drm_crtc_vblank_count(&k->crtc), k->underflows);
++	if (++runs < 4)
++		schedule_delayed_work(&k->report_work, 3 * HZ);
++}
++
++/* debugfs "kirin_dump": the DSS register ranges dumped at probe, now */
++static int kirin_dump_show(struct seq_file *m, void *arg)
++{
++	struct drm_debugfs_entry *entry = m->private;
++	struct kirin_dss *k = to_kirin(entry->dev);
++
++	mutex_lock(&k->hw_lock);
++	if (k->hw_on)
++		kirin_dump_state(k);
++	seq_printf(m, "%s (see the kernel log)\n", k->hw_on ? "dumped" : "powered off");
++	mutex_unlock(&k->hw_lock);
++	return 0;
++}
++
++/* debugfs "kirin_edp": the bridge's registers, as far as it is powered */
++static int kirin_edp_show(struct seq_file *m, void *arg)
++{
++	struct drm_debugfs_entry *entry = m->private;
++	struct kirin_dss *k = to_kirin(entry->dev);
++
++	mutex_lock(&k->hw_lock);
++	if (k->hw_on)
++		kirin_edp_dump(k);
++	seq_printf(m, "%s (see the kernel log)\n", k->hw_on ? "dumped" : "powered off");
++	mutex_unlock(&k->hw_lock);
++	return 0;
++}
++
++static int kirin_frames_show(struct seq_file *m, void *arg)
++{
++	struct drm_debugfs_entry *entry = m->private;
++	struct kirin_dss *k = to_kirin(entry->dev);
++	unsigned long flags;
++	ktime_t raw, est;
++
++	spin_lock_irqsave(&k->irq_lock, flags);
++	raw = k->vbl_raw;
++	est = k->vbl_est;
++	spin_unlock_irqrestore(&k->irq_lock, flags);
++
++	seq_printf(m, "vblanks %llu flips %lu\n", drm_crtc_vblank_count(&k->crtc), k->flips);
++	seq_printf(m, "flip gap 1:%lu 2:%lu 3:%lu 4+:%lu vblanks\n", k->flip_gap[0],
++		   k->flip_gap[1], k->flip_gap[2], k->flip_gap[3]);
++	seq_printf(m, "flushes in blanking %lu, foreign imports refused %lu, underflows %u\n",
++		   k->flush_in_blank, k->foreign_imports, k->underflows);
++	seq_printf(m, "frame %llu ns, last vblank irq latency over estimate %lld ns\n",
++		   k->frame_ns, ktime_to_ns(ktime_sub(raw, est)));
++	return 0;
++}
++
++/* ------------------------------------------------------------------------ */
++/* commits */
++
++static struct drm_atomic_state *kirin_atomic_state_alloc(struct drm_device *dev)
++{
++	struct kirin_atomic_state *ks = kzalloc(sizeof(*ks), GFP_KERNEL);
++
++	if (!ks)
++		return NULL;
++	if (drm_atomic_state_init(dev, &ks->base) < 0) {
++		kfree(ks);
++		return NULL;
++	}
++	return &ks->base;
++}
++
++static void kirin_atomic_state_free(struct drm_atomic_state *state)
++{
++	drm_atomic_state_default_release(state);
++	kfree(to_kirin_state(state));
++}
++
++/*
++ * Up to the hardware latching the new state: the time critical part. As
++ * drm_atomic_helper_commit_tail_rpm(): the CRTC is powered up before its
++ * planes are programmed, and planes of a switched-off CRTC are left alone.
++ */
++static void kirin_commit_hw(struct drm_atomic_state *state)
++{
++	struct drm_device *dev = state->dev;
++
++	drm_atomic_helper_wait_for_fences(dev, state, false);
++	drm_atomic_helper_wait_for_dependencies(state);
++	drm_atomic_helper_commit_modeset_disables(dev, state);
++	drm_atomic_helper_commit_modeset_enables(dev, state);
++	drm_atomic_helper_commit_planes(dev, state, DRM_PLANE_COMMIT_ACTIVE_ONLY);
++	drm_atomic_helper_fake_vblank(state);
++	drm_atomic_helper_commit_hw_done(state);
++}
++
++static void kirin_commit_cleanup(struct drm_atomic_state *state)
++{
++	if (kirin_commit_needs_vblank(state))
++		drm_atomic_helper_wait_for_vblanks(state->dev, state);
++	drm_atomic_helper_cleanup_planes(state->dev, state);
++	drm_atomic_helper_commit_cleanup_done(state);
++	drm_atomic_state_put(state);
++}
++
++static void kirin_commit_cleanup_work(struct work_struct *work)
++{
++	kirin_commit_cleanup(container_of(work, struct drm_atomic_state, commit_work));
++}
++
++static void kirin_commit_hw_work(struct kthread_work *work)
++{
++	struct kirin_atomic_state *ks = container_of(work, struct kirin_atomic_state, hw_work);
++
++	kirin_commit_hw(&ks->base);
++	/* waiting for the vblank to clean up must not hold up the next commit */
++	queue_work(system_unbound_wq, &ks->base.commit_work);
++}
++
++/*
++ * drm_atomic_helper_commit() with the hardware part of nonblocking commits
++ * on a SCHED_FIFO thread instead of an ordinary kworker: a compositor
++ * commits about 2 ms before the vblank from a real-time thread and must not
++ * wait behind busy CPUs to get the registers written.
++ */
++static int kirin_atomic_commit(struct drm_device *dev, struct drm_atomic_state *state,
++			       bool nonblock)
++{
++	struct kirin_dss *k = to_kirin(dev);
++	struct kirin_atomic_state *ks = to_kirin_state(state);
++	int ret;
++
++	if (state->async_update || !k->commit_worker)
++		return drm_atomic_helper_commit(dev, state, nonblock);
++
++	ret = drm_atomic_helper_setup_commit(state, nonblock);
++	if (ret)
++		return ret;
++
++	INIT_WORK(&state->commit_work, kirin_commit_cleanup_work);
++	kthread_init_work(&ks->hw_work, kirin_commit_hw_work);
++
++	ret = drm_atomic_helper_prepare_planes(dev, state);
++	if (ret)
++		return ret;
++
++	if (!nonblock) {
++		ret = drm_atomic_helper_wait_for_fences(dev, state, true);
++		if (ret)
++			goto err;
++	}
++
++	ret = drm_atomic_helper_swap_state(state, true);
++	if (ret)
++		goto err;
++
++	drm_atomic_state_get(state);
++	if (nonblock) {
++		kthread_queue_work(k->commit_worker, &ks->hw_work);
++	} else {
++		kirin_commit_hw(state);
++		kirin_commit_cleanup(state);
++	}
++	return 0;
++
++err:
++	drm_atomic_helper_unprepare_planes(dev, state);
++	return ret;
++}
++
++/* ------------------------------------------------------------------------ */
++/* device */
++
++static struct drm_gem_object *kirin_gem_prime_import(struct drm_device *dev,
++						     struct dma_buf *dma_buf)
++{
++	struct kirin_dss *k = to_kirin(dev);
++
++	if (!drm_gem_is_prime_exported_dma_buf(dev, dma_buf) && !foreign_import) {
++		k->foreign_imports++;
++		return ERR_PTR(-EINVAL);
++	}
++	return drm_gem_prime_import(dev, dma_buf);
++}
++
++static const struct drm_mode_config_funcs kirin_mode_config_funcs = {
++	/* dirty-fb support: Xorg front-buffer rendering reaches atomic_update */
++	.fb_create = drm_gem_fb_create_with_dirty,
++	.atomic_check = drm_atomic_helper_check,
++	.atomic_commit = kirin_atomic_commit,
++	.atomic_state_alloc = kirin_atomic_state_alloc,
++	.atomic_state_clear = drm_atomic_state_default_clear,
++	.atomic_state_free = kirin_atomic_state_free,
++};
++
++DEFINE_DRM_GEM_DMA_FOPS(kirin_fops);
++
++static const struct drm_driver kirin_drm_driver = {
++	.driver_features = DRIVER_GEM | DRIVER_MODESET | DRIVER_ATOMIC,
++	.fops = &kirin_fops,
++	DRM_GEM_DMA_DRIVER_OPS,
++	.gem_prime_import = kirin_gem_prime_import,
++	DRM_FBDEV_DMA_DRIVER_OPS,
++	.name = "kirin",
++	.desc = "HiSilicon Kirin 990 DSS",
++	.major = 1,
++	.minor = 0,
++};
++
++static int kirin_modeset_init(struct kirin_dss *k)
++{
++	struct drm_device *drm = &k->drm;
++	u32 formats[ARRAY_SIZE(kirin_formats)];
++	unsigned int i;
++	int ret;
++
++	ret = drmm_mode_config_init(drm);
++	if (ret)
++		return ret;
++	drm->mode_config.min_width = 16;
++	drm->mode_config.min_height = 16;
++	drm->mode_config.max_width = 4096;
++	drm->mode_config.max_height = 4096;
++	drm->mode_config.preferred_depth = 24;
++	drm->mode_config.funcs = &kirin_mode_config_funcs;
++
++	for (i = 0; i < ARRAY_SIZE(kirin_formats); i++)
++		formats[i] = kirin_formats[i].fourcc;
++
++	ret = drm_universal_plane_init(drm, &k->plane, 0, &kirin_plane_funcs,
++				       formats, ARRAY_SIZE(formats),
++				       kirin_modifiers, DRM_PLANE_TYPE_PRIMARY,
++				       NULL);
++	if (ret)
++		return ret;
++	drm_plane_helper_add(&k->plane, &kirin_plane_helper_funcs);
++
++	if (cursor_plane) {
++		k->cursor_blank = dmam_alloc_coherent(drm->dev,
++						      KIRIN_CURSOR_BLANK * KIRIN_CURSOR_BLANK * 4,
++						      &k->cursor_blank_dma, GFP_KERNEL);
++		if (!k->cursor_blank)
++			cursor_plane = false;
++	}
++
++	if (cursor_plane) {
++		ret = drm_universal_plane_init(drm, &k->cursor, 0, &kirin_plane_funcs,
++					       formats, ARRAY_SIZE(formats),
++					       kirin_modifiers, DRM_PLANE_TYPE_CURSOR,
++					       NULL);
++		if (ret)
++			return ret;
++		drm_plane_helper_add(&k->cursor, &kirin_cursor_helper_funcs);
++		drm_plane_create_blend_mode_property(&k->cursor,
++				BIT(DRM_MODE_BLEND_PIXEL_NONE) |
++				BIT(DRM_MODE_BLEND_PREMULTI));
++		drm->mode_config.cursor_width = KIRIN_CURSOR_MAX;
++		drm->mode_config.cursor_height = KIRIN_CURSOR_MAX;
++	}
++
++	ret = drmm_crtc_init_with_planes(drm, &k->crtc, &k->plane,
++					 cursor_plane ? &k->cursor : NULL,
++					 &kirin_crtc_funcs, NULL);
++	if (ret)
++		return ret;
++	drm_crtc_helper_add(&k->crtc, &kirin_crtc_helper_funcs);
++
++	if (k->output_dp) {
++		ret = drmm_encoder_init(drm, &k->encoder, &kirin_encoder_funcs,
++					DRM_MODE_ENCODER_TMDS, NULL);
++		if (ret)
++			return ret;
++		k->encoder.possible_crtcs = drm_crtc_mask(&k->crtc);
++		/* dw-dp creates the DP connector; skip the eDP connector */
++	} else {
++		ret = drmm_encoder_init(drm, &k->encoder, &kirin_encoder_funcs,
++					DRM_MODE_ENCODER_DSI, NULL);
++		if (ret)
++			return ret;
++		k->encoder.possible_crtcs = drm_crtc_mask(&k->crtc);
++
++		ret = drmm_connector_init(drm, &k->connector, &kirin_connector_funcs,
++					  DRM_MODE_CONNECTOR_eDP, NULL);
++		if (ret)
++			return ret;
++		drm_connector_helper_add(&k->connector, &kirin_connector_helper_funcs);
++		k->connector.status = connector_status_connected;
++		ret = drm_connector_attach_encoder(&k->connector, &k->encoder);
++		if (ret)
++			return ret;
++	}
++
++	ret = drm_vblank_init(drm, 1);
++	if (ret)
++		return ret;
++
++	if (k->output_dp) {
++		ret = kirin990_dp_bind(&k->encoder);
++		if (ret)
++			return ret;
++	}
++
++	drm_mode_config_reset(drm);
++	return 0;
++}
++
++/*
++ * Take over the pipeline UEFI lit: mode, scanout channel and layer, and a
++ * check that the DSI and bridge set-up this driver would program matches.
++ */
++static int kirin_takeover(struct kirin_dss *k)
++{
++	int ret;
++
++	if (dump_state)
++		kirin_dump_state(k);
++	/*
++	 * Follow the display pipe UEFI enabled: it may drive DP through
++	 * MCTL_CTL0/OVL0 (W515 UEFI) or MCTL_CTL1/OVL1 (what 4.19 ends up
++	 * using).  The mutex and the RCH flush must go to that instance or the
++	 * channel updates never latch.
++	 */
++	if (k->dp_pipe) {
++		bool ctl0 = !!(dss_rd(k, DSS_MCTL_CTL0 + MCTL_CTL_EN));
++		bool ctl1 = !!(dss_rd(k, DSS_MCTL_CTL(1) + MCTL_CTL_EN));
++
++		drm_info(&k->drm, "UEFI pipes: MCTL_CTL0 %d, MCTL_CTL1 %d\n", ctl0, ctl1);
++		if (ctl0) {
++			k->mctl = DSS_MCTL_CTL0;
++			k->ovl = DSS_OVL0;
++			k->ov_oen = MCTL_OV_OEN_OV0;
++		} else {
++			k->mctl = DSS_MCTL_CTL(1);
++			k->ovl = DSS_OVL1;
++			k->ov_oen = MCTL_OV_OEN_OV1;
++		}
++		drm_info(&k->drm, "taking over MCTL %#x / OVL %#x (surface %#x)\n",
++			 k->mctl, k->ovl, dss_rd(k, k->ovl + OV_SIZE));
++	}
++
++	ret = k->dp_pipe ? kirin_read_fw_mode_dp(k) : kirin_read_fw_mode(k);
++	if (ret)
++		return dev_err_probe(k->drm.dev, ret, "can't read the firmware mode\n");
++	ret = kirin_find_fw_layer(k);
++	if (ret)
++		return ret;
++	if (!k->dp_pipe) {
++		kirin_dsi_check_fw(k);
++		kirin_edp_dump(k);
++	}
++
++	k->smmu_scr = dss_rd(k, DSS_SMMU + SMMU_SCR) | SMMU_SCR_GLB_BYPASS;
++	k->hw_on = true;
++	k->fw_pipeline = true;
++	k->primary_setup = true;
++	if (k->dp_pipe) {
++		const struct kirin_format *fmt =
++			kirin_find_format(DRM_FORMAT_XRGB8888);
++
++		if (fmt) {
++			kirin_dp_scan_setup(k, fmt, 1920u * 1080u * 4u);
++			if (k->scan_wb)
++				kirin_dp_dbuf_setup(k, fmt, 1920u * 1080u * 4u);
++		}
++	}
++	drm_info(&k->drm, "DP: takeover done\n");
++	return 0;
++}
++
++/* no picture from UEFI: power down again and set up at the first enable */
++static void kirin_cold(struct kirin_dss *k)
++{
++	drm_info(&k->drm, "display not running (LDI off), will power it up from reset\n");
++	kirin_dsi_default_mode(k, &k->fw_mode);
++	k->ch = k->dp_pipe ? KIRIN_DP_RCH : KIRIN_PRIMARY_RCH;
++	k->layer = 0;
++	k->cursor_ch = KIRIN_CURSOR_RCH;
++	k->cursor_layer = 1;
++	k->rch_ctl = KIRIN_RCH_CTL_DEFAULT;
++	k->rch_buf_ctrl = KIRIN_RCH_BUF_CTRL_DEFAULT;
++	k->rch_bitext = KIRIN_RCH_BITEXT_DEFAULT;
++	k->smmu_scr = KIRIN_SMMU_SCR_DEFAULT;
++	selftest = false;
++
++	clk_bulk_disable_unprepare(k->num_dsi_clks, k->dsi_clks);
++	kirin_dss_power_off(k, KIRIN_OFF_DSS);
++	k->off_level = KIRIN_OFF_DSS;
++}
++
++static int kirin_dss_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct kirin_dss *k;
++	bool running;
++	int ret;
++
++	k = devm_drm_dev_alloc(dev, &kirin_drm_driver, struct kirin_dss, drm);
++	if (IS_ERR(k))
++		return PTR_ERR(k);
++	platform_set_drvdata(pdev, k);
++	spin_lock_init(&k->irq_lock);
++	spin_lock_init(&k->pinned_lock);
++	mutex_init(&k->blit_lock);
++	INIT_DELAYED_WORK(&k->blit_work, kirin_blit_work);
++	init_waitqueue_head(&k->blit_wait);
++	atomic64_set(&k->blit_seq, 0);
++	k->output_dp = of_property_read_bool(dev->of_node, "w515,output-dp");
++	k->dp_pipe = k->output_dp;
++	k->mctl = k->dp_pipe ? DSS_MCTL_CTL(1) : DSS_MCTL_CTL0;
++	k->ovl = k->dp_pipe ? DSS_OVL1 : DSS_OVL0;
++	k->ov_oen = k->dp_pipe ? MCTL_OV_OEN_OV1 : MCTL_OV_OEN_OV0;
++
++	k->base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(k->base))
++		return PTR_ERR(k->base);
++
++	/* DSI0 LDI (index 3) for eDP; DP LDI is index 7 (GIC 388) */
++	k->irq = platform_get_irq(pdev, k->dp_pipe ? 7 : 3);
++	if (k->irq < 0)
++		return k->irq;
++
++	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
++	if (ret)
++		return ret;
++
++	/* powers and clocks the DSS as UEFI has it, so its registers can be read */
++	ret = kirin_power_init(k);
++	if (ret)
++		return ret;
++	/*
++	 * On W515 the panel is driven by the DP LDI at 0x7e000, not by the LDI
++	 * embedded in the DSI0 block, so the DSI enable bit says nothing.  When
++	 * UEFI lit the DP output we take the running pipeline over instead of
++	 * powering the DSS domain down: the overlay registers can only be
++	 * written by the secure world, so they must not be lost.
++	 */
++	running = k->dp_pipe ? !!(dss_rd(k, DSS_DP_LDI0 + DP_LDI_CTRL) & DP_LDI_EN)
++			     : !!(dsi_rd(k, MIPI_LDI_CTRL) & LDI_EN);
++	drm_info(&k->drm, "LDI state: dsi %d dp %#x (pipe %s)\n",
++		 !!(dsi_rd(k, MIPI_LDI_CTRL) & LDI_EN),
++		 dss_rd(k, DSS_DP_LDI0 + DP_LDI_CTRL),
++		 k->dp_pipe ? "DP" : "DSI0");
++
++	ret = kirin_dsi_init(k);
++	if (ret)
++		return ret;
++	ret = kirin_edp_init(k, running);
++	if (ret)
++		return ret;
++
++	if (running) {
++		ret = kirin_takeover(k);
++		if (ret)
++			return ret;
++	} else {
++		kirin_cold(k);
++	}
++
++	if (selftest)
++		kirin_selftest(k);
++
++	ret = kirin_modeset_init(k);
++	if (ret)
++		return ret;
++	if (running)
++		kirin_edp_read_edid(k);
++
++	INIT_WORK(&k->recover_work, kirin_recover_work);
++
++	/* mask everything but vsync/underflow before hooking the interrupt */
++	if (running) {
++		if (k->dp_pipe) {
++			kirin_dp_irq_init(k);
++		} else {
++			dsi_wr(k, MIPI_LDI_CPU_ITF_INT_MSK,
++			       ~(u32)(LDI_INT_UNFLOW | LDI_INT_VSYNC));
++			dsi_wr(k, MIPI_LDI_CPU_ITF_INTS, ~0u);
++		}
++	}
++	ret = devm_request_irq(dev, k->irq, kirin_dss_irq, running ? 0 : IRQF_NO_AUTOEN,
++			       "kirin-dss", k);
++	if (ret)
++		return ret;
++
++	/*
++	 * Stage29: hand over all display ownership to this DRM driver.  The
++	 * DP path previously kept simpledrm (and its UEFI framebuffer) alive,
++	 * which left card1/Unknown-1 registered as a second display device.
++	 * Remove every conflicting framebuffer driver (simple-framebuffer /
++	 * simpledrm) before registering our DRM device.
++	 */
++	ret = aperture_remove_all_conflicting_devices(kirin_drm_driver.name);
++	if (ret)
++		return ret;
++	drm_info(&k->drm,
++		 "aperture: removed conflicting framebuffer devices (simpledrm/simple-framebuffer)\n");
++
++	drm_debugfs_add_file(&k->drm, "kirin_state", kirin_state_show, NULL);
++	drm_debugfs_add_file(&k->drm, "kirin_frames", kirin_frames_show, NULL);
++	drm_debugfs_add_file(&k->drm, "kirin_edp", kirin_edp_show, NULL);
++	drm_debugfs_add_file(&k->drm, "kirin_dump", kirin_dump_show, NULL);
++
++	if (k->dp_pipe) {
++		k->blit_task = kthread_run(kirin_dp_blit_thread, k, "kirin-blit");
++		if (IS_ERR(k->blit_task)) {
++			drm_warn(&k->drm, "no blit thread: %pe\n", k->blit_task);
++			k->blit_task = NULL;
++		} else {
++			sched_set_fifo(k->blit_task);
++		}
++	}
++
++	if (rt_commit) {
++		struct kthread_worker *worker = kthread_run_worker(0, "kirin-commit");
++
++		if (IS_ERR(worker)) {
++			drm_warn(&k->drm, "no commit thread: %pe\n", worker);
++		} else {
++			sched_set_fifo(worker->task);
++			k->commit_worker = worker;
++		}
++	}
++
++	ret = drm_dev_register(&k->drm, 0);
++	if (ret)
++		return ret;
++
++	drm_client_setup(&k->drm, NULL);
++
++	if (selftest) {
++		INIT_DELAYED_WORK(&k->report_work, kirin_report_work);
++		schedule_delayed_work(&k->report_work, 2 * HZ);
++	}
++	return 0;
++}
++
++static void kirin_dss_remove(struct platform_device *pdev)
++{
++	struct kirin_dss *k = platform_get_drvdata(pdev);
++
++	if (k->dp_pipe) {
++		struct drm_framebuffer *old;
++		unsigned long flags;
++
++		if (k->blit_task) {
++			kthread_stop(k->blit_task);
++			k->blit_task = NULL;
++		}
++		cancel_delayed_work_sync(&k->blit_work);
++		spin_lock_irqsave(&k->pinned_lock, flags);
++		old = k->pinned_fb;
++		k->pinned_fb = NULL;
++		spin_unlock_irqrestore(&k->pinned_lock, flags);
++		if (old)
++			drm_framebuffer_put(old);
++		cancel_delayed_work_sync(&k->blit_work);
++	}
++	if (selftest)
++		cancel_delayed_work_sync(&k->report_work);
++	drm_dev_unplug(&k->drm);
++	drm_atomic_helper_shutdown(&k->drm);
++	cancel_work_sync(&k->recover_work);
++	if (k->commit_worker)
++		kthread_destroy_worker(k->commit_worker);
++}
++
++static void kirin_dss_shutdown(struct platform_device *pdev)
++{
++	struct kirin_dss *k = platform_get_drvdata(pdev);
++
++	if (k->dp_pipe) {
++		struct drm_framebuffer *old;
++		unsigned long flags;
++
++		if (k->blit_task) {
++			kthread_stop(k->blit_task);
++			k->blit_task = NULL;
++		}
++		cancel_delayed_work_sync(&k->blit_work);
++		spin_lock_irqsave(&k->pinned_lock, flags);
++		old = k->pinned_fb;
++		k->pinned_fb = NULL;
++		spin_unlock_irqrestore(&k->pinned_lock, flags);
++		if (old)
++			drm_framebuffer_put(old);
++		cancel_delayed_work_sync(&k->blit_work);
++	}
++	if (selftest)
++		cancel_delayed_work_sync(&k->report_work);
++	drm_atomic_helper_shutdown(&k->drm);
++}
++
++static int kirin_dss_suspend(struct device *dev)
++{
++	struct kirin_dss *k = dev_get_drvdata(dev);
++
++	return drm_mode_config_helper_suspend(&k->drm);
++}
++
++static int kirin_dss_resume(struct device *dev)
++{
++	struct kirin_dss *k = dev_get_drvdata(dev);
++
++	return drm_mode_config_helper_resume(&k->drm);
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(kirin_dss_pm_ops, kirin_dss_suspend, kirin_dss_resume);
++
++static const struct of_device_id kirin_dss_of_match[] = {
++	{ .compatible = "hisilicon,kunpeng902-dpe" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, kirin_dss_of_match);
++
++static struct platform_driver kirin_dss_driver = {
++	.probe = kirin_dss_probe,
++	.remove = kirin_dss_remove,
++	.shutdown = kirin_dss_shutdown,
++	.driver = {
++		.name = "kirin990-dss",
++		.of_match_table = kirin_dss_of_match,
++		.pm = pm_sleep_ptr(&kirin_dss_pm_ops),
++	},
++};
++module_platform_driver(kirin_dss_driver);
++
++MODULE_DESCRIPTION("HiSilicon Kirin 990 display subsystem DRM driver");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/gpu/drm/hisilicon/kirin990/kirin990_drv.h b/drivers/gpu/drm/hisilicon/kirin990/kirin990_drv.h
+index 9d284396f..694bdea5a 100755
+--- a/drivers/gpu/drm/hisilicon/kirin990/kirin990_drv.h
++++ b/drivers/gpu/drm/hisilicon/kirin990/kirin990_drv.h
+@@ -104,6 +104,7 @@ struct kirin_dss {
+ 	struct drm_connector connector;
+ 
+ 	struct drm_display_mode fw_mode;
++	struct drm_display_mode cur_mode;
+ 	unsigned int ch;		/* read channel feeding OV0 */
+ 	unsigned int layer;		/* OV0 layer used by that channel */
+ 	bool smmu_translate;		/* firmware used the DSS SMMU for this channel */
+@@ -170,6 +171,8 @@ struct kirin_dss {
+ 	void *dbuf_wb;
+ 	dma_addr_t dbuf_dma;
+ 	u64 dbuf_flips;
++	/* Stage29 rc2: read-only primary format diagnostic (no extra DFC writes) */
++	u32 pinned_fourcc;
+ 	int off_level;			/* KIRIN_OFF_* the display is powered down to */
+ 	struct regulator *media_supply, *vivobus_supply, *dss_supply;
+ 	struct clk_bulk_data *core_clks;
+@@ -268,6 +271,7 @@ void kirin_dss_power_off(struct kirin_dss *k, int level);
+ void kirin_dss_hw_init(struct kirin_dss *k, const struct drm_display_mode *mode);
+ void kirin_primary_program(struct kirin_dss *k, dma_addr_t addr, u32 pitch,
+ 			   const struct kirin_format *fmt);
++void kirin_dss_set_mode(struct kirin_dss *k, const struct drm_display_mode *mode);
+ 
+ /* kirin990_dp.c */
+ int kirin990_dp_bind(struct drm_encoder *encoder);
+diff --git a/drivers/gpu/drm/hisilicon/kirin990/kirin990_drv.h.orig b/drivers/gpu/drm/hisilicon/kirin990/kirin990_drv.h.orig
+new file mode 100755
+index 000000000..d676c9fc2
+--- /dev/null
++++ b/drivers/gpu/drm/hisilicon/kirin990/kirin990_drv.h.orig
+@@ -0,0 +1,279 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * HiSilicon Kirin 990 display subsystem (DSS v510) DRM driver: shared state.
++ */
++#ifndef __KIRIN990_DRV_H__
++#define __KIRIN990_DRV_H__
++
++#include <linux/clk.h>
++#include <linux/io.h>
++#include <linux/kthread.h>
++#include <linux/mutex.h>
++#include <linux/spinlock.h>
++#include <linux/wait.h>
++#include <linux/atomic.h>
++#include <linux/workqueue.h>
++
++#include <drm/display/drm_dp_helper.h>
++#include <drm/drm_connector.h>
++#include <drm/drm_crtc.h>
++#include <drm/drm_device.h>
++#include <drm/drm_encoder.h>
++#include <drm/drm_modes.h>
++#include <drm/drm_plane.h>
++
++#include "kirin990_dss_regs.h"
++
++struct backlight_device;
++struct gpio_desc;
++struct i2c_client;
++struct regulator;
++
++#define KIRIN_NUM_RCH		8
++
++/*
++ * Read channels, indexed by the MCTL channel number (vendor DSS_RCHN_*:
++ * D2, D3, V0, G0, V1, G1, D0, D1).
++ */
++struct kirin_rch {
++	u32 dma;	/* DMA block; DFC, DMA_BUF and REG_DEFAULT hang off it */
++	u8 smr_first;	/* first SMMU stream (SMR) index */
++	u8 smr_num;
++};
++
++extern const struct kirin_rch kirin_rch[KIRIN_NUM_RCH];
++
++/*
++ * Channels used after a power-up from reset (scaler-less, so there is no
++ * scaler or sharpening stage to set up), and the channel defaults UEFI uses.
++ */
++#define KIRIN_PRIMARY_RCH		1
++#define KIRIN_CURSOR_RCH		6
++#define KIRIN_DP_RCH			3	/* G0: the channel 4.19 uses for DP */
++#define KIRIN_RCH_CTL_DEFAULT		0xf000
++#define KIRIN_RCH_BUF_CTRL_DEFAULT	0xc
++#define KIRIN_RCH_BITEXT_DEFAULT	0x2
++#define KIRIN_SMMU_SCR_DEFAULT		0x000f8001	/* UEFI: global bypass */
++
++/* how far the display is powered down while off (module parameter power_off) */
++enum {
++	KIRIN_OFF_NONE,		/* scanout back to the UEFI framebuffer only */
++	KIRIN_OFF_PANEL,	/* backlight, panel, bridge, DSI */
++	KIRIN_OFF_CLOCKS,	/* + DSS clocks */
++	KIRIN_OFF_DSS,		/* + DSS power domain */
++	KIRIN_OFF_ALL,		/* + vivobus and media1 domains */
++};
++
++struct kirin_format {
++	u32 fourcc;
++	u8 dma_fmt;
++	u8 dfc_fmt;
++	bool alpha;
++};
++
++/*
++ * D-PHY and DSI host timing for the panel link, computed the way the vendor
++ * driver does (hisi_mipi_dsi.c). Delays are in lane byte clock cycles.
++ */
++struct kirin_dphy {
++	u64 lane_clock;			/* Hz, after PLL rounding */
++	u64 lane_byte_clk;		/* Hz */
++	u32 pll_posdiv, pll_fbkdiv;
++	u32 clk_pre_delay, clk_post_delay, clk_t_lpx, clk_t_hs_prepare;
++	u32 clk_t_hs_zero, clk_t_hs_trail;
++	u32 data_pre_delay, data_post_delay, data_t_lpx, data_t_hs_prepare;
++	u32 data_t_hs_zero, data_t_hs_trail;
++	u32 clk_lane_lp2hs, clk_lane_hs2lp, data_lane_lp2hs, data_lane_hs2lp;
++	u32 phy_stop_wait;
++	u32 clk_division;		/* TX escape clock divider */
++};
++
++struct kirin_dss {
++	struct drm_device drm;
++	void __iomem *base;
++	void __iomem *peri_crg;
++	int irq;
++
++	struct drm_plane plane;
++	struct drm_plane cursor;
++	unsigned int cursor_ch;		/* read channel of the cursor plane */
++	unsigned int cursor_layer;	/* OV0 layer of the cursor plane */
++	u32 rch_ctl, rch_buf_ctrl, rch_bitext;	/* channel defaults, from UEFI */
++	struct drm_crtc crtc;
++	struct drm_encoder encoder;
++	struct drm_connector connector;
++
++	struct drm_display_mode fw_mode;
++	unsigned int ch;		/* read channel feeding OV0 */
++	unsigned int layer;		/* OV0 layer used by that channel */
++	bool smmu_translate;		/* firmware used the DSS SMMU for this channel */
++	/* firmware scanout buffer (reserved by UEFI), for the probe self test */
++	u32 fw_addr, fw_stride, fw_ctrl, fw_fmt, fw_mif1;
++	u32 fw_smr[4];
++	bool fw_translate;
++	bool primary_setup;		/* primary channel fully programmed since power-up */
++	u32 smmu_scr;			/* DSS SMMU global control (UEFI's, in bypass) */
++
++	spinlock_t irq_lock;
++	u32 underflows;
++	struct work_struct recover_work;
++	struct delayed_work report_work;
++
++	/* transparent buffer the cursor layer shows while "hidden" */
++	void *cursor_blank;
++	dma_addr_t cursor_blank_dma;
++
++	/* nonblocking commits run here: SCHED_FIFO, as msm's commit threads */
++	struct kthread_worker *commit_worker;
++
++	/* filtered vblank timestamps (irq_lock) */
++	ktime_t vbl_raw, vbl_est;
++	u64 frame_ns;
++
++	/* primary plane flips: vblanks between consecutive new frames */
++	u64 last_flip_vbl;
++	unsigned long flips, flip_gap[4];	/* 1, 2, 3, 4+ vblanks */
++	unsigned long flush_in_blank;		/* flushed in VFP/VSW/VBP */
++	unsigned long foreign_imports;		/* dma-bufs refused */
++
++	/* ---- power (kirin990_power.c) ---- */
++	struct mutex hw_lock;		/* power transitions vs. debugfs readers */
++	bool hw_on;			/* DSS registers are clocked and powered */
++	bool fw_pipeline;		/* still the pipeline UEFI set up */
++	bool ldi_pending;		/* start the LDI after the next plane flush */
++	/* the display pipe the CRTC scans out of (see kirin990_power.c) */
++	u32 mctl;			/* DSS_MCTL_CTL0 (DSI0) / DSS_MCTL_CTL(1) (DP) */
++	u32 ovl;			/* DSS_OVL0 / DSS_OVL1 */
++	u32 ov_oen;			/* MCTL_OV_OEN_OV0 / _OV1 */
++	bool dp_pipe;			/* scan out through the DP LDI, not DSI0 */
++	/* route A: pinned contiguous scanout buffer + cacheable alias */
++	void *scan_wb;			/* write-back alias of scan_dma */
++	dma_addr_t scan_dma;
++	/* route A: blit statistics + fallback refresher */
++	struct mutex blit_lock;		/* serialises blits */
++	u64 blit_count;
++	dma_addr_t last_src_dma;
++	u32 last_src_px;
++	u32 last_dst_px;
++	u32 last_dram_px;
++	bool blit_logged;
++	spinlock_t pinned_lock;		/* protects pinned_fb */
++	struct drm_framebuffer *pinned_fb;
++	struct delayed_work blit_work;
++	/* DP LDI vblank-driven blitter + RCH3 double buffer */
++	struct task_struct *blit_task;
++	wait_queue_head_t blit_wait;
++	atomic64_t blit_seq;
++	bool vblank_enabled;
++	bool dp_dbuf;
++	unsigned int dbuf_ch;
++	void *dbuf_wb;
++	dma_addr_t dbuf_dma;
++	u64 dbuf_flips;
++	/* Stage29: force explicit DFC format reprogramming on enable/format change */
++	u32 pinned_fourcc;
++	u8 scan_dfc_fmt;
++	bool scan_dfc_valid;
++	int off_level;			/* KIRIN_OFF_* the display is powered down to */
++	struct regulator *media_supply, *vivobus_supply, *dss_supply;
++	struct clk_bulk_data *core_clks;
++	int num_core_clks;
++	struct clk *pri_clk, *mmbuf_clk;
++	unsigned long pri_rate, mmbuf_rate;
++	unsigned long power_cycles, link_failures;
++
++	/* ---- DSI0 host, D-PHY, LDI (kirin990_dsi.c) ---- */
++	struct kirin_dphy dphy;
++	u32 dsi_bit_clk_mhz;
++	struct clk_bulk_data *dsi_clks;
++	int num_dsi_clks;
++
++	/* ---- SN65DSI86 bridge, eDP panel, backlight (kirin990_edp.c) ---- */
++	struct i2c_client *bridge;
++	struct clk *bridge_refclk;
++	struct gpio_desc *gpio_1v2, *gpio_1v8, *gpio_bridge_en, *gpio_panel_vdd;
++	struct backlight_device *backlight;
++	struct delayed_work backlight_work;
++	ktime_t panel_off_time;
++	struct drm_dp_aux aux;		/* DDC over the bridge's AUX channel */
++	const struct drm_edid *edid;	/* the panel's, applied in get_modes() */
++	bool edid_tried;
++	bool output_dp;		/* route DSS output to DP (W515) instead of DSI0 */
++};
++
++#define to_kirin(x) container_of(x, struct kirin_dss, drm)
++
++static inline u32 dss_rd(struct kirin_dss *k, u32 off)
++{
++	return readl(k->base + off);
++}
++
++static inline void dss_wr(struct kirin_dss *k, u32 off, u32 val)
++{
++	writel(val, k->base + off);
++}
++
++static inline void dss_rmw(struct kirin_dss *k, u32 off, u32 mask, u32 val)
++{
++	dss_wr(k, off, (dss_rd(k, off) & ~mask) | (val & mask));
++}
++
++static inline u32 dsi_rd(struct kirin_dss *k, u32 off)
++{
++	return readl(k->base + DSS_DSI0 + off);
++}
++
++static inline void dsi_wr(struct kirin_dss *k, u32 off, u32 val)
++{
++	writel(val, k->base + DSS_DSI0 + off);
++}
++
++static inline void dsi_rmw(struct kirin_dss *k, u32 off, u32 mask, u32 val)
++{
++	dsi_wr(k, off, (dsi_rd(k, off) & ~mask) | (val & mask));
++}
++
++/* kirin990_drv.c */
++void kirin_mutex_lock(struct kirin_dss *k);
++void kirin_mutex_unlock(struct kirin_dss *k);
++const struct kirin_format *kirin_find_format(u32 fourcc);
++void kirin_layer_program(struct kirin_dss *k, unsigned int ch, unsigned int layer,
++			 dma_addr_t addr, u32 pitch, const struct kirin_format *fmt,
++			 u32 sx, u32 w, u32 h, u32 dx, u32 dy, u32 alpha);
++
++/* kirin990_dsi.c */
++int kirin_dsi_init(struct kirin_dss *k);
++void kirin_dsi_check_fw(struct kirin_dss *k);
++int kirin_dsi_on(struct kirin_dss *k, const struct drm_display_mode *mode);
++void kirin_dsi_off(struct kirin_dss *k);
++void kirin_ldi_enable(struct kirin_dss *k);
++void kirin_ldi_disable(struct kirin_dss *k);
++void kirin_dp_ldi_program(struct kirin_dss *k, const struct drm_display_mode *m);
++void kirin_dp_ldi_enable(struct kirin_dss *k);
++void kirin_dp_ldi_disable(struct kirin_dss *k);
++u64 kirin_dsi_frame_ns(struct kirin_dss *k, const struct drm_display_mode *mode);
++void kirin_dsi_default_mode(struct kirin_dss *k, struct drm_display_mode *mode);
++
++/* kirin990_edp.c */
++int kirin_edp_init(struct kirin_dss *k, bool running);
++void kirin_edp_dump(struct kirin_dss *k);
++void kirin_edp_read_edid(struct kirin_dss *k);
++void kirin_edp_power_on(struct kirin_dss *k);
++int kirin_edp_enable(struct kirin_dss *k);
++void kirin_edp_disable(struct kirin_dss *k);
++void kirin_edp_power_off(struct kirin_dss *k);
++void kirin_backlight_on_later(struct kirin_dss *k, unsigned int ms);
++void kirin_backlight_off(struct kirin_dss *k);
++
++/* kirin990_power.c */
++int kirin_power_init(struct kirin_dss *k);
++int kirin_dss_power_on(struct kirin_dss *k, int level);
++void kirin_dss_power_off(struct kirin_dss *k, int level);
++void kirin_dss_hw_init(struct kirin_dss *k, const struct drm_display_mode *mode);
++void kirin_primary_program(struct kirin_dss *k, dma_addr_t addr, u32 pitch,
++			   const struct kirin_format *fmt);
++
++/* kirin990_dp.c */
++int kirin990_dp_bind(struct drm_encoder *encoder);
++
++#endif /* __KIRIN990_DRV_H__ */
+diff --git a/drivers/gpu/drm/hisilicon/kirin990/kirin990_dss_regs.h b/drivers/gpu/drm/hisilicon/kirin990/kirin990_dss_regs.h
+index 27009aea5..9925dce4a 100644
+--- a/drivers/gpu/drm/hisilicon/kirin990/kirin990_dss_regs.h
++++ b/drivers/gpu/drm/hisilicon/kirin990/kirin990_dss_regs.h
+@@ -307,6 +307,8 @@
+ #define DP_LDI_VFP_VBP			0x00c	/* VFP | VBP << 16	*/
+ #define DP_LDI_VSW			0x010	/* VSYNC - 1		*/
+ #define DP_LDI_VACT			0x014	/* VACT - 1		*/
++#define DP_LDI_WM0			0x11c	/* 4.19 1080p reference: 0x12c */
++#define DP_LDI_WM1			0x120	/* 4.19 1080p reference: 0x109 */
+ #define DP_LDI_CTRL			0x024
+ #define   DP_LDI_EN			BIT(0)
+ #define DP_LDI_INTS			0x248
+diff --git a/drivers/gpu/drm/hisilicon/kirin990/kirin990_power.c b/drivers/gpu/drm/hisilicon/kirin990/kirin990_power.c
+index 5249dfe82..6884e812a 100755
+--- a/drivers/gpu/drm/hisilicon/kirin990/kirin990_power.c
++++ b/drivers/gpu/drm/hisilicon/kirin990/kirin990_power.c
+@@ -8,6 +8,8 @@
+ #include <linux/clk.h>
+ #include <linux/delay.h>
+ #include <linux/iopoll.h>
++#include <linux/math.h>
++#include <linux/module.h>
+ #include <linux/platform_device.h>
+ #include <linux/regulator/consumer.h>
+ 
+@@ -22,6 +24,11 @@
+ #define DSS_OFF_RATE		104000000UL
+ #define DPHY_REF_RATE		19200000UL
+ 
++/* Draft: keep clock changes opt-in until the 4.19 EDC0/DP LDI ratio is verified. */
++static bool dp_dynamic_clk;
++module_param(dp_dynamic_clk, bool, 0644);
++MODULE_PARM_DESC(dp_dynamic_clk, "reprogram clk_edc0 on DP mode changes (draft default: off)");
++
+ /* enabled in this order (vendor dpe_common_clk_enable, dpe_inner_clk_enable) */
+ static const char * const kirin_core_clk_names[] = {
+ 	"clk_dss_axi_mm", "aclk_dss", "pclk_dss", "clk_edc0",
+@@ -294,6 +301,45 @@ static const struct dss_reg_val kirin_clk_gating[] = {
+ 	{ DSS_PIPE_SW_DSI0 + 0x100 + PIPE_SW_CLK_SEL, 0 },	/* WB */
+ };
+ 
++
++/*
++ * Draft: 4.19 reference at 1920x1080 has DP_LDI0+0x11c=0x12c (300) and
++ * +0x120=0x109 (265).  Scale with hdisplay as a first cut; this formula must
++ * be checked against the vendor set_reg_for_dp_ldi() disassembly on 720p.
++ */
++static void kirin_dp_ldi_watermarks(const struct drm_display_mode *m,
++				    u32 *wm0, u32 *wm1)
++{
++	*wm0 = max_t(u32, 1, DIV_ROUND_CLOSEST(300u * m->hdisplay, 1920u));
++	*wm1 = max_t(u32, 1, DIV_ROUND_CLOSEST(265u * m->hdisplay, 1920u));
++}
++
++/*
++ * Draft helper: clk_edc0 is the MEDIA1_CRG EDC0 output (currently 553333334
++ * Hz left by UEFI).  The dual-pixel DP path may need a different divider on
++ * mode change; the factor below is deliberately guarded by dp_dynamic_clk.
++ */
++static void kirin_dp_set_pixel_clock(struct kirin_dss *k,
++				     const struct drm_display_mode *m)
++{
++	unsigned long target, got;
++	int ret;
++
++	if (!k->pri_clk)
++		return;
++	target = max_t(unsigned long, DSS_CORE_RATE,
++		       (unsigned long)m->clock * 1000UL * 2UL);
++	ret = clk_set_rate(k->pri_clk, target);
++	got = clk_get_rate(k->pri_clk);
++	if (ret)
++		drm_warn(&k->drm, "clk_edc0 set_rate(%lu) failed: %d (now %lu)\n",
++			 target, ret, got);
++	else
++		drm_info(&k->drm, "clk_edc0 %lu -> %lu for %dx%d@%d\n",
++			 k->pri_rate, got, m->hdisplay, m->vdisplay, drm_mode_vrefresh(m));
++	k->pri_rate = got;
++}
++
+ /* vendor init_dbuf(): one SRAM, thresholds as fractions of its depth */
+ static void kirin_init_dbuf(struct kirin_dss *k, const struct drm_display_mode *m)
+ {
+@@ -318,6 +364,22 @@ static void kirin_init_dbuf(struct kirin_dss *k, const struct drm_display_mode *
+ 	dss_rmw(k, DSS_DISP_GLB + DSS_DFS_OK_MASK, BIT(0), 0);
+ }
+ 
++void kirin_dss_set_mode(struct kirin_dss *k, const struct drm_display_mode *mode)
++{
++	if (!mode || !mode->hdisplay || !mode->vdisplay)
++		return;
++	k->cur_mode = *mode;
++	if (!k->dp_pipe)
++		return;
++	if (dp_dynamic_clk)
++		kirin_dp_set_pixel_clock(k, mode);
++	if (k->hw_on) {
++		kirin_init_dbuf(k, mode);
++		kirin_dp_ldi_program(k, mode);
++		kirin_dp_ldi_enable(k);
++	}
++}
++
+ /* vendor init_acm() + init_igm_gmp_xcc_gm(): colour processing of both DPPs bypassed */
+ static void kirin_init_dpp_bypass(struct kirin_dss *k)
+ {
+@@ -380,6 +442,7 @@ void kirin_dss_hw_init(struct kirin_dss *k, const struct drm_display_mode *m)
+ 	u32 size = ((m->vdisplay - 1) << 16) | (m->hdisplay - 1);
+ 	unsigned int i;
+ 
++	k->cur_mode = *m;
+ 	for (i = 0; i < ARRAY_SIZE(kirin_clk_gating); i++)
+ 		dss_wr(k, kirin_clk_gating[i].off, kirin_clk_gating[i].val);
+ 
+@@ -502,7 +565,8 @@ void kirin_dss_hw_init(struct kirin_dss *k, const struct drm_display_mode *m)
+ void kirin_primary_program(struct kirin_dss *k, dma_addr_t addr, u32 pitch,
+ 			   const struct kirin_format *fmt)
+ {
+-	const struct drm_display_mode *m = &k->fw_mode;
++	const struct drm_display_mode *m = k->cur_mode.hdisplay ?
++		&k->cur_mode : &k->fw_mode;
+ 
+ 	k->ch = k->dp_pipe ? KIRIN_DP_RCH : KIRIN_PRIMARY_RCH;
+ 	k->layer = 0;
+@@ -530,8 +594,7 @@ void kirin_dp_ldi_program(struct kirin_dss *k, const struct drm_display_mode *m)
+ 		{ 0x064, 0x00000001 }, { 0x074, 0x3ff00000 },
+ 		{ 0x078, 0x000ffc00 }, { 0x07c, 0x000003ff },
+ 		{ 0x084, 0x00000003 }, { 0x088, 0x00000003 },
+-		{ 0x09c, 0x00000001 }, { 0x11c, 0x0000012c },
+-		{ 0x120, 0x00000109 }, { 0x12c, 0x00000006 },
++		{ 0x09c, 0x00000001 }, { 0x12c, 0x00000006 },
+ 	};
+ 	u32 hfp = m->hsync_start - m->hdisplay;
+ 	u32 hbp = m->htotal - m->hsync_end;
+@@ -539,6 +602,7 @@ void kirin_dp_ldi_program(struct kirin_dss *k, const struct drm_display_mode *m)
+ 	u32 vfp = m->vsync_start - m->vdisplay;
+ 	u32 vbp = m->vtotal - m->vsync_end;
+ 	u32 vsw = m->vsync_end - m->vsync_start;
++	u32 wm0, wm1;
+ 	unsigned int i;
+ 
+ 	dss_wr(k, DSS_DP_LDI0 + DP_LDI_HFP_HBP, (hbp << 16) | hfp);
+@@ -550,6 +614,9 @@ void kirin_dp_ldi_program(struct kirin_dss *k, const struct drm_display_mode *m)
+ 	dss_wr(k, DSS_DP_LDI0 + 0x050, vfp);
+ 	for (i = 0; i < ARRAY_SIZE(misc); i++)
+ 		dss_wr(k, DSS_DP_LDI0 + misc[i].off, misc[i].val);
++	kirin_dp_ldi_watermarks(m, &wm0, &wm1);
++	dss_wr(k, DSS_DP_LDI0 + DP_LDI_WM0, wm0);
++	dss_wr(k, DSS_DP_LDI0 + DP_LDI_WM1, wm1);
+ 	/* started together with the first frame (kirin_crtc_atomic_flush) */
+ 	dss_wr(k, DSS_DP_LDI0 + DP_LDI_CTRL, 0);
+ }

@@ -1,0 +1,26 @@
+diff --git a/drivers/gpu/drm/hisilicon/kirin990/kirin990_drv.c b/drivers/gpu/drm/hisilicon/kirin990/kirin990_drv.c
+index 96db7c0..e0edaea 100644
+--- a/drivers/gpu/drm/hisilicon/kirin990/kirin990_drv.c
++++ b/drivers/gpu/drm/hisilicon/kirin990/kirin990_drv.c
+@@ -907,6 +907,21 @@ static bool kirin_dp_dbuf_setup(struct kirin_dss *k,
+ 			ch, rd_addr, lower_32_bits(dma), rd_ctl, rd_oen, oen,
+ 			rd_sel, sel, dss_rd(k, r->dma + DMA_CH_CLK_SEL),
+ 			dss_rd(k, r->dma + DMA_FBCD_CTRL_GATE));
++		/* Stage29: capture MIF/clock/DMA state around the failed RCH3 setup */
++		drm_err(&k->drm,
++			"DP: RCH%u diag: MIF_EN=%#x CH%u_CTRL0=%#x CH%u_CTRL0=%#x CH%u_CTRL1=%#x CMD_RELOAD=%#x GLB_CLK=%#x CORE_CLK=%#x CH_CLK=%#x FBCD=%#x DMA_CTRL=%#x DFC_FMT=%#x\n",
++			ch,
++			dss_rd(k, DSS_MIF + MIF_ENABLE),
++			k->ch, dss_rd(k, DSS_MIF + MIF_CH(k->ch) + MIF_CTRL0),
++			ch, dss_rd(k, DSS_MIF + MIF_CH(ch) + MIF_CTRL0),
++			ch, dss_rd(k, DSS_MIF + MIF_CH(ch) + MIF_CTRL1),
++			dss_rd(k, DSS_MIF + MIF_CMD_RELOAD),
++			dss_rd(k, DSS_GLB + GLB_MODULE_CLK_SEL),
++			dss_rd(k, DSS_DISP_GLB + MODULE_CORE_CLK_SEL),
++			dss_rd(k, r->dma + DMA_CH_CLK_SEL),
++			dss_rd(k, r->dma + DMA_FBCD_CTRL_GATE),
++			dss_rd(k, r->dma + DMA_CTRL),
++			dss_rd(k, r->dma + DFC_BASE + DFC_DISP_FMT));
+ 		dss_wr(k, k->mctl + MCTL_CTL_MUTEX, 1);
+ 		dss_wr(k, DSS_MCTL_SYS + MCTL_RCH_OV_OEN(ch), 0);
+ 		dss_rmw(k, r->dma + DMA_CH_CTL, CH_CTL_EN, 0);

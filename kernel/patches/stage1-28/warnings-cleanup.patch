@@ -1,0 +1,152 @@
+--- a/drivers/phy/hisilicon/phy-kirin990-usb3.c
++++ b/drivers/phy/hisilicon/phy-kirin990-usb3.c
+@@ -631,15 +631,24 @@
+ {
+ 	int ret;
+ 
+-	if (p->vdd085)
+-		regulator_enable(p->vdd085);
+-	if (p->vdd18)
+-		regulator_enable(p->vdd18);
+-	if (p->clk_mmc_usbdp)
+-		clk_prepare_enable(p->clk_mmc_usbdp);
++	if (p->vdd085) {
++		ret = regulator_enable(p->vdd085);
++		if (ret)
++			return ret;
++	}
++	if (p->vdd18) {
++		ret = regulator_enable(p->vdd18);
++		if (ret)
++			goto err_vdd085;
++	}
++	if (p->clk_mmc_usbdp) {
++		ret = clk_prepare_enable(p->clk_mmc_usbdp);
++		if (ret)
++			goto err_vdd18;
++	}
+ 	ret = regulator_enable(p->vdd33);
+ 	if (ret)
+-		return ret;
++		goto err_clk_mmc;
+ 
+ 	ret = kirin990_clk_on(p, CLK_HCLK);
+ 	if (ret)
+@@ -691,6 +700,15 @@
+ 	kirin990_clk_off(p, CLK_HCLK);
+ err_vdd:
+ 	regulator_disable(p->vdd33);
++err_clk_mmc:
++	if (p->clk_mmc_usbdp)
++		clk_disable_unprepare(p->clk_mmc_usbdp);
++err_vdd18:
++	if (p->vdd18)
++		regulator_disable(p->vdd18);
++err_vdd085:
++	if (p->vdd085)
++		regulator_disable(p->vdd085);
+ 	return ret;
+ }
+ 
+@@ -700,6 +718,12 @@
+ 	kirin990_controller_clks_off(p);
+ 	kirin990_clk_off(p, CLK_HCLK);
+ 	regulator_disable(p->vdd33);
++	if (p->clk_mmc_usbdp)
++		clk_disable_unprepare(p->clk_mmc_usbdp);
++	if (p->vdd18)
++		regulator_disable(p->vdd18);
++	if (p->vdd085)
++		regulator_disable(p->vdd085);
+ }
+ 
+ static int kirin990_usb_phy_init(struct phy *phy)
+@@ -735,15 +759,24 @@
+ 	dev_dbg(p->dev, "before init: mmc0crg clk %#x rst %#x, noc idle %#x\n",
+ 		clk, rst, noc);
+ 
+-	if (p->vdd085)
+-		regulator_enable(p->vdd085);
+-	if (p->vdd18)
+-		regulator_enable(p->vdd18);
+-	if (p->clk_mmc_usbdp)
+-		clk_prepare_enable(p->clk_mmc_usbdp);
++	if (p->vdd085) {
++		ret = regulator_enable(p->vdd085);
++		if (ret)
++			return ret;
++	}
++	if (p->vdd18) {
++		ret = regulator_enable(p->vdd18);
++		if (ret)
++			goto err_vdd085;
++	}
++	if (p->clk_mmc_usbdp) {
++		ret = clk_prepare_enable(p->clk_mmc_usbdp);
++		if (ret)
++			goto err_vdd18;
++	}
+ 	ret = regulator_enable(p->vdd33);
+ 	if (ret)
+-		return ret;
++		goto err_clk_mmc;
+ 
+ 	kirin990_usb2_vregbypass(p);
+ 
+@@ -779,6 +812,15 @@
+ 	kirin990_misc_ctrl_off(p);
+ err_vdd:
+ 	regulator_disable(p->vdd33);
++err_clk_mmc:
++	if (p->clk_mmc_usbdp)
++		clk_disable_unprepare(p->clk_mmc_usbdp);
++err_vdd18:
++	if (p->vdd18)
++		regulator_disable(p->vdd18);
++err_vdd085:
++	if (p->vdd085)
++		regulator_disable(p->vdd085);
+ 	return ret;
+ }
+ 
+--- a/drivers/gpu/drm/hisilicon/kirin990/kirin990_drv.h
++++ b/drivers/gpu/drm/hisilicon/kirin990/kirin990_drv.h
+@@ -269,4 +269,7 @@
+ void kirin_primary_program(struct kirin_dss *k, dma_addr_t addr, u32 pitch,
+ 			   const struct kirin_format *fmt);
+ 
++/* kirin990_dp.c */
++int kirin990_dp_bind(struct drm_encoder *encoder);
++
+ #endif /* __KIRIN990_DRV_H__ */
+--- a/drivers/gpu/drm/hisilicon/kirin990/kirin990_drv.c
++++ b/drivers/gpu/drm/hisilicon/kirin990/kirin990_drv.c
+@@ -2073,8 +2073,6 @@
+ 	.minor = 0,
+ };
+ 
+-extern int kirin990_dp_bind(struct drm_encoder *encoder);
+-
+ static int kirin_modeset_init(struct kirin_dss *k)
+ {
+ 	struct drm_device *drm = &k->drm;
+--- a/drivers/gpu/drm/bridge/synopsys/dw-dp.c
++++ b/drivers/gpu/drm/bridge/synopsys/dw-dp.c
+@@ -1677,7 +1677,7 @@
+ 	return !drm_dp_channel_eq_ok(link_status, dp->link.lanes);
+ }
+ 
+-static void dw_dp_link_disable(struct dw_dp *dp)
++static void __maybe_unused dw_dp_link_disable(struct dw_dp *dp)
+ {
+ 	struct dw_dp_link *link = &dp->link;
+ 
+@@ -1757,7 +1757,7 @@
+ 	}
+ }
+ 
+-static void dw_dp_reset(struct dw_dp *dp)
++static void __maybe_unused dw_dp_reset(struct dw_dp *dp)
+ {
+ 	int val;
+ 

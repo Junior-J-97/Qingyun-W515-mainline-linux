@@ -1,0 +1,61 @@
+// USB: Kirin 990 DWC3 (host only) + USB 3.1/DP combo PHY + on-board
+// Realtek RTS5411 hub (USB 2.0 part 0bda:5411, USB 3 part 0bda:0411), behind
+// which sit the built-in camera and plugged-in devices such as an RTL8153 adapter.
+
+&{/usb_phy@f8480000} {
+	#phy-cells = <0>;
+	hisilicon,usb-dp-ctrl = <&{/hisi_usb_dp_ctrl@f8481000}>;
+	hisilicon,dwc3 = <&{/hisi_usb@f8480000/dwc3@f8400000}>;
+	hisilicon,pericrg-syscon = <&{/crgctrl@fff05000}>;
+	hisilicon,mmc0crg-syscon = <&{/mmc0crg_for_usb}>;
+	hisilicon,pctrl-syscon = <&{/pctrl@fe02e000}>;
+	hisilicon,sctrl-syscon = <&{/sysctrl@fa89b000}>;
+	hisilicon,pmctrl-syscon = <&{/pmctrl@fff01000}>;
+	hisilicon,hsdt-sctrl-syscon = <&{/hsdt_sysctrl@f8181000}>;
+};
+
+&{/hisi_usb@f8480000} {
+	phys = <&{/usb_phy@f8480000}>;
+	phy-names = "usb";
+};
+
+&{/hisi_usb@f8480000/dwc3@f8400000} {
+	dr_mode = "host";
+	/delete-property/ extcon;
+	/delete-property/ linux,sysdev_is_parent;
+};
+
+// Enable the DWC3 controller in USB 2.0-only mode. The PHY driver takes the
+// dedicated usb2-only path, which enables LDO23 and USB2 PHY clocks/registers
+// while skipping MMC0CRG_USB_MISC_RST, MISC_CFGA0_PHY_RESET_N, combo PHY CR,
+// TCA and hisi_usb_dp_ctrl accesses so the UEFI-trained DP link stays intact.
+&{/usb_phy@f8480000} {
+	status = "okay";
+};
+
+&{/hisi_usb@f8480000} {
+	status = "okay";
+	host-maximum-speed = "high-speed";
+};
+
+&{/hisi_usb@f8480000/dwc3@f8400000} {
+	maximum-speed = "high-speed";
+};
+
+// Rear-panel USB hub power/reset lines.  GPIO105 is ffa0f000 offset 1
+// (GPIO104..111) and GPIO114 is ffa10000 offset 2 (GPIO112..115).
+// The vendor raw numbers in back_hub_reset_gpio/hub_bpwr_gpio are not Linux
+// gpiolib numbers and are intentionally left untouched.
+&{/amba/hw_usb_hub} {
+	pinctrl-0 = <&{/pinmux@f8580000/gpio105_pmx_func}
+		     &{/pinmux@f8580800/gpio105_cfg_func}
+		     &{/pinmux@f8580000/gpio114_pmx_func}
+		     &{/pinmux@f8580800/gpio114_cfg_func}>;
+	pinctrl-1 = <&{/pinmux@f8580000/gpio105_pmx_idle}
+		     &{/pinmux@f8580800/gpio105_cfg_idle}
+		     &{/pinmux@f8580000/gpio114_pmx_idle}
+		     &{/pinmux@f8580800/gpio114_cfg_idle}>;
+
+	back-hub-reset-gpios = <&{/amba/gpio@ffa0f000} 1 0>;
+	hub-bpwr-gpios = <&{/amba/gpio@ffa10000} 2 0>;
+};

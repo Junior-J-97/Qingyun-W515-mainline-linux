@@ -1,0 +1,8 @@
+--- /dev/null	2026-12-18 20:26:22.383769789 +0800
++++ <LIBVIRT_IMAGES>/hi1103-sdio-work/src/linux-l410-6.18.54-l410.2/w515/dt/fixups.d/71-dwmmc2-taurus.dtsi	2026-12-19 14:01:05.619343673 +0800
+@@ -0,0 +1,5 @@
++// W515 Hi1103 SDIO: ensure dwmmc2 uses taurus DW-MSHC compatible (draft)
++&{/dwmmc2@F8104000} {
++	status = "okay";
++	compatible = "hisilicon,taurus-dw-mshc";
++};

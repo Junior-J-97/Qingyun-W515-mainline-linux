@@ -1,0 +1,2928 @@
+diff -ruN '--exclude=.git' '--exclude=w515' '--exclude=*.bak*' l410_base/drivers/gpu/drm/bridge/synopsys/dw-dp.c oldtree_ref/drivers/gpu/drm/bridge/synopsys/dw-dp.c
+--- l410_base/drivers/gpu/drm/bridge/synopsys/dw-dp.c	2026-10-08 09:41:41.000000000 +0800
++++ oldtree_ref/drivers/gpu/drm/bridge/synopsys/dw-dp.c	2026-12-12 03:37:52.460961888 +0800
+@@ -1664,10 +1664,22 @@
+ 
+ 	set_bit(0, dp->sdp_reg_bank);
+ 
+-	ret = dw_dp_link_enable(dp);
+-	if (ret < 0) {
+-		dev_err(dp->dev, "failed to enable link: %d\n", ret);
++	if (dp->plat_data.skip_link_train) {
++		/*
++		 * UEFI's link training AND video stream are already running.
++		 * Touch nothing: rewriting CCTL/PHYIF/VIDEO_CONFIG on a live link
++		 * is what turned the picture black during bring-up.
++		 */
++		dp->link.rate = 540000;	/* only for the driver's own checks */
++		dp->link.lanes = 2;
++		dev_info(dp->dev, "skip_link_train: leaving UEFI's DPTX alone\n");
+ 		return;
++	} else {
++		ret = dw_dp_link_enable(dp);
++		if (ret < 0) {
++			dev_err(dp->dev, "failed to enable link: %d\n", ret);
++			return;
++		}
+ 	}
+ 
+ 	ret = dw_dp_video_enable(dp);
+@@ -1700,6 +1712,16 @@
+ {
+ 	struct dw_dp *dp = bridge_to_dp(bridge);
+ 
++	/*
++	 * UEFI is still driving the panel through this controller.  Resetting
++	 * it here (dw_dp_reset) wipes VIDEO_CONFIG and the stream, which is what
++	 * turned the screen black on the first DRM modeset.
++	 */
++	if (dp->plat_data.skip_link_train) {
++		dev_info(dp->dev, "skip_link_train: keeping UEFI's DPTX alive\n");
++		return;
++	}
++
+ 	dw_dp_video_disable(dp);
+ 	dw_dp_link_disable(dp);
+ 	bitmap_zero(dp->sdp_reg_bank, SDP_REG_BANK_SIZE);
+@@ -1724,6 +1746,9 @@
+ {
+ 	struct dw_dp *dp = bridge_to_dp(bridge);
+ 
++	if (dp->plat_data.skip_link_train)
++		return connector_status_connected;
++
+ 	if (!dw_dp_hpd_detect(dp))
+ 		return connector_status_disconnected;
+ 
+@@ -1740,6 +1765,9 @@
+ 	const struct drm_edid *edid;
+ 	int ret;
+ 
++	if (dp->plat_data.skip_link_train)
++		return NULL;	/* reuse UEFI link; skip AUX EDID */
++
+ 	ret = phy_power_on(dp->phy);
+ 	if (ret)
+ 		return NULL;
+@@ -1751,6 +1779,24 @@
+ 	return edid;
+ }
+ 
++static int dw_dp_bridge_get_modes(struct drm_bridge *bridge,
++				  struct drm_connector *connector)
++{
++	struct dw_dp *dp = bridge_to_dp(bridge);
++
++	if (dp->plat_data.skip_link_train) {
++		int ret;
++
++		/* no EDID: advertise RGB444 so bridge bus-fmt selection works */
++		connector->display_info.color_formats = DRM_COLOR_FORMAT_RGB444;
++		ret = drm_add_modes_noedid(connector, 1920, 1080);
++		drm_set_preferred_mode(connector, 1920, 1080);
++		return ret;
++	}
++
++	return 0;
++}
++
+ static u32 *dw_dp_bridge_atomic_get_output_bus_fmts(struct drm_bridge *bridge,
+ 						    struct drm_bridge_state *bridge_state,
+ 						    struct drm_crtc_state *crtc_state,
+@@ -1824,6 +1870,7 @@
+ 	.atomic_disable = dw_dp_bridge_atomic_disable,
+ 	.detect = dw_dp_bridge_detect,
+ 	.edid_read = dw_dp_bridge_edid_read,
++	.get_modes = dw_dp_bridge_get_modes,
+ };
+ 
+ static int dw_dp_link_retrain(struct dw_dp *dp)
+@@ -1980,7 +2027,12 @@
+ 	dp->dev = dev;
+ 	dp->pixel_mode = plat_data->pixel_mode;
+ 
+-	dp->plat_data.max_link_rate = plat_data->max_link_rate;
++	dp->plat_data = *plat_data;
++	if (plat_data->skip_link_train) {
++		/* valid link params for mode_valid/bandwidth checks */
++		dp->link.rate = 540000;	/* HBR2 */
++		dp->link.lanes = 2;	/* W515 UEFI 2-lane */
++	}
+ 	bridge = &dp->bridge;
+ 	mutex_init(&dp->irq_lock);
+ 	INIT_WORK(&dp->hpd_work, dw_dp_hpd_work);
+@@ -2014,32 +2066,16 @@
+ 		return ERR_CAST(dp->aux_clk);
+ 	}
+ 
+-	dp->i2s_clk = devm_clk_get(dev, "i2s");
+-	if (IS_ERR(dp->i2s_clk)) {
+-		dev_err_probe(dev, PTR_ERR(dp->i2s_clk), "failed to get i2s clock\n");
+-		return ERR_CAST(dp->i2s_clk);
+-	}
+-
+-	dp->spdif_clk = devm_clk_get(dev, "spdif");
+-	if (IS_ERR(dp->spdif_clk)) {
+-		dev_err_probe(dev, PTR_ERR(dp->spdif_clk), "failed to get spdif clock\n");
+-		return ERR_CAST(dp->spdif_clk);
+-	}
+-
+-	dp->hdcp_clk = devm_clk_get(dev, "hdcp");
+-	if (IS_ERR(dp->hdcp_clk)) {
+-		dev_err_probe(dev, PTR_ERR(dp->hdcp_clk), "failed to get hdcp clock\n");
+-		return ERR_CAST(dp->hdcp_clk);
+-	}
+-
+-	dp->rstc = devm_reset_control_get(dev, NULL);
+-	if (IS_ERR(dp->rstc)) {
+-		dev_err_probe(dev, PTR_ERR(dp->rstc), "failed to get reset control\n");
+-		return ERR_CAST(dp->rstc);
+-	}
++	dp->i2s_clk = devm_clk_get_optional(dev, "i2s");
++	dp->spdif_clk = devm_clk_get_optional(dev, "spdif");
++	dp->hdcp_clk = devm_clk_get_optional(dev, "hdcp");
++	dp->rstc = devm_reset_control_get_optional(dev, NULL);
+ 
+ 	bridge->of_node = dev->of_node;
+-	bridge->ops = DRM_BRIDGE_OP_DETECT | DRM_BRIDGE_OP_EDID | DRM_BRIDGE_OP_HPD;
++	if (plat_data->skip_link_train)
++		bridge->ops = DRM_BRIDGE_OP_DETECT | DRM_BRIDGE_OP_MODES;
++	else
++		bridge->ops = DRM_BRIDGE_OP_DETECT | DRM_BRIDGE_OP_EDID | DRM_BRIDGE_OP_HPD;
+ 	bridge->type = DRM_MODE_CONNECTOR_DisplayPort;
+ 	bridge->ycbcr_420_allowed = true;
+ 
+diff -ruN '--exclude=.git' '--exclude=w515' '--exclude=*.bak*' l410_base/drivers/gpu/drm/hisilicon/kirin990/kirin990_dp.c oldtree_ref/drivers/gpu/drm/hisilicon/kirin990/kirin990_dp.c
+--- l410_base/drivers/gpu/drm/hisilicon/kirin990/kirin990_dp.c	1970-01-01 08:00:00.000000000 +0800
++++ oldtree_ref/drivers/gpu/drm/hisilicon/kirin990/kirin990_dp.c	2026-12-12 02:16:09.678786356 +0800
+@@ -0,0 +1,73 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Kirin 990 DisplayPort TX glue: bind the Synopsys DesignWare DP core
++ * (dw-dp.c) to the kirin990 DSS encoder. The DP link is left as UEFI
++ * trained it (DP4), so the bridge skips link training and only enables
++ * the video stream. The combo PHY is kept in DP4 by Build #8 (USB disabled).
++ */
++
++#include <linux/module.h>
++#include <linux/mod_devicetable.h>
++#include <linux/of_device.h>
++#include <linux/platform_device.h>
++#include <drm/bridge/dw_dp.h>
++#include <drm/drm_bridge_connector.h>
++#include <drm/drm_connector.h>
++#include <drm/drm_encoder.h>
++
++static struct platform_device *kirin990_dp_pdev;
++
++int kirin990_dp_bind(struct drm_encoder *encoder)
++{
++	static const struct dw_dp_plat_data plat_data = {
++		.max_link_rate = 270000,	/* HBR2 */
++		.pixel_mode = DW_DP_MP_DUAL_PIXEL,
++		.skip_link_train = true,	/* reuse the UEFI-trained DP4 link */
++	};
++	struct drm_connector *connector;
++	struct dw_dp *dp;
++
++	if (!kirin990_dp_pdev)
++		return -EPROBE_DEFER;
++
++	dp = dw_dp_bind(&kirin990_dp_pdev->dev, encoder, &plat_data);
++	if (IS_ERR(dp))
++		return PTR_ERR(dp);
++
++	connector = drm_bridge_connector_init(encoder->dev, encoder);
++	if (IS_ERR(connector))
++		return PTR_ERR(connector);
++
++	return drm_connector_attach_encoder(connector, encoder);
++}
++EXPORT_SYMBOL_GPL(kirin990_dp_bind);
++
++static int kirin990_dp_probe(struct platform_device *pdev)
++{
++	kirin990_dp_pdev = pdev;
++	return 0;
++}
++
++static void kirin990_dp_remove(struct platform_device *pdev)
++{
++	kirin990_dp_pdev = NULL;
++}
++
++static const struct of_device_id kirin990_dp_of_match[] = {
++	{ .compatible = "hisilicon,drm_hisi_dp" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, kirin990_dp_of_match);
++
++static struct platform_driver kirin990_dp_driver = {
++	.probe = kirin990_dp_probe,
++	.remove = kirin990_dp_remove,
++	.driver = {
++		.name = "kirin990-dp",
++		.of_match_table = kirin990_dp_of_match,
++	},
++};
++module_platform_driver(kirin990_dp_driver);
++
++MODULE_DESCRIPTION("HiSilicon Kirin 990 DisplayPort TX glue");
++MODULE_LICENSE("GPL");
+diff -ruN '--exclude=.git' '--exclude=w515' '--exclude=*.bak*' l410_base/drivers/gpu/drm/hisilicon/kirin990/kirin990_drv.c oldtree_ref/drivers/gpu/drm/hisilicon/kirin990/kirin990_drv.c
+--- l410_base/drivers/gpu/drm/hisilicon/kirin990/kirin990_drv.c	2026-10-08 09:41:41.000000000 +0800
++++ oldtree_ref/drivers/gpu/drm/hisilicon/kirin990/kirin990_drv.c	2026-12-18 01:20:48.847837974 +0800
+@@ -19,6 +19,7 @@
+  */
+ 
+ #include <linux/aperture.h>
++#include <linux/atomic.h>
+ #include <linux/clk.h>
+ #include <linux/delay.h>
+ #include <linux/dma-mapping.h>
+@@ -32,6 +33,9 @@
+ #include <linux/pm.h>
+ #include <linux/sched.h>
+ #include <linux/soc/hisilicon/l410-perf.h>
++#include <linux/wait.h>
++
++#include <asm/cacheflush.h>
+ 
+ #include <drm/clients/drm_client_setup.h>
+ #include <drm/drm_atomic.h>
+@@ -72,6 +76,8 @@
+ };
+ 
+ static const struct kirin_format kirin_formats[] = {
++	/* (6,5) = the pair that rendered the 2o-21 colour bands without the
++	 * R/B swap; (5,6) turned the penguins' feet blue. */
+ 	{ DRM_FORMAT_XRGB8888, DMA_FMT_XRGB8888, DFC_FMT_XRGB8888, false },
+ 	{ DRM_FORMAT_ARGB8888, DMA_FMT_ARGB8888, DFC_FMT_ARGB8888, true },
+ 	{ DRM_FORMAT_XBGR8888, DMA_FMT_XRGB8888, DFC_FMT_XBGR8888, false },
+@@ -99,7 +105,7 @@
+ module_param(dump_state, bool, 0444);
+ MODULE_PARM_DESC(dump_state, "Dump the firmware DSS state at probe");
+ 
+-static bool selftest = true;
++static bool selftest = false;
+ module_param(selftest, bool, 0444);
+ MODULE_PARM_DESC(selftest, "Scan out test patterns at probe and log the output CRCs");
+ 
+@@ -107,7 +113,13 @@
+  * Verified on the L410 with Plasma (KWin uses it): no LDI underflow through
+  * cursor moves, shape changes, hiding, window drags and maximize cycles.
+  */
+-static bool cursor_plane = true;
++/*
++ * Route A DP takeover: keep the UEFI pipeline untouched after takeover.
++ * The hardware cursor plane programs RCH6 + OVL0 layer1 and MCTL_SYS, which
++ * blacked out the pinned scanout path once Xorg started. Xorg falls back to
++ * its software cursor when no cursor plane is exposed.
++ */
++static bool cursor_plane = false;
+ module_param(cursor_plane, bool, 0444);
+ MODULE_PARM_DESC(cursor_plane, "Expose a hardware cursor plane");
+ 
+@@ -120,6 +132,15 @@
+ MODULE_PARM_DESC(vblank_filter, "Filter the interrupt latency out of vblank timestamps");
+ 
+ /*
++ * Route A refreshes the pinned scan buffer from a delayed work because the
++ * DP RCH address latches only once at takeover. 16 ms tracks ~60 Hz.
++ */
++static unsigned int blit_interval_ms = 16;
++module_param(blit_interval_ms, uint, 0644);
++MODULE_PARM_DESC(blit_interval_ms,
++		 "DP fallback blit interval in milliseconds (default 16 = ~60 Hz)");
++
++/*
+  * The DSS scans out through a 32-bit DMA window without an IOMMU; buffers of
+  * other drivers (e.g. Panfrost's) are neither contiguous nor below 4 GiB, and
+  * mapping them bounces through swiotlb for milliseconds before failing.
+@@ -175,6 +196,11 @@
+ 	{ "SMMU_CB", DSS_SMMU + 0x200, 0x30 },
+ 	{ "DISP_GLB", 0xa1000, 0x40 },
+ 	{ "PIPE_SW", 0xbe000, 0x40 },
++	{ "PIPE_SW_DP", DSS_PIPE_SW_DP, 0x20 },
++	{ "DP_LDI0", DSS_DP_LDI0, 0x140 },
++	{ "DP_LDI0_INT", DSS_DP_LDI0 + 0x240, 0x10 },
++	{ "MCTL_CTL1", DSS_MCTL_CTL(1), 0x100 },
++	{ "OVL1", DSS_OVL1, 0x60 },
+ };
+ 
+ static void kirin_dump_block(struct kirin_dss *k, const char *name, u32 off, u32 len)
+@@ -256,6 +282,39 @@
+ }
+ 
+ /*
++ * The DP display path keeps its raster in the DP LDI at 0x7e000, in pixels:
++ * HFP | HBP << 16, HSW - 1, HACT - 1 and the same four for the vertical side.
++ * Rebuild a DRM mode out of it (1920x1080@60 on the W515 panel: HFP 88,
++ * HBP 148, HSW 44, VFP 4, VBP 36, VSW 5 -> 2200 x 1125).
++ */
++static int kirin_read_fw_mode_dp(struct kirin_dss *k)
++{
++	struct drm_display_mode *m = &k->fw_mode;
++	u32 h = dss_rd(k, DSS_DP_LDI0 + DP_LDI_HFP_HBP);
++	u32 v = dss_rd(k, DSS_DP_LDI0 + DP_LDI_VFP_VBP);
++	u32 hfp = h & 0xffff, hbp = h >> 16;
++	u32 vfp = v & 0xffff, vbp = v >> 16;
++	u32 hsw = (dss_rd(k, DSS_DP_LDI0 + DP_LDI_HSW) & 0xffff) + 1;
++	u32 vsw = (dss_rd(k, DSS_DP_LDI0 + DP_LDI_VSW) & 0xffff) + 1;
++
++	memset(m, 0, sizeof(*m));
++	m->hdisplay = (dss_rd(k, DSS_DP_LDI0 + DP_LDI_HACT) & 0xffff) + 1;
++	m->hsync_start = m->hdisplay + hfp;
++	m->hsync_end = m->hsync_start + hsw;
++	m->htotal = m->hsync_end + hbp;
++	m->vdisplay = (dss_rd(k, DSS_DP_LDI0 + DP_LDI_VACT) & 0xffff) + 1;
++	m->vsync_start = m->vdisplay + vfp;
++	m->vsync_end = m->vsync_start + vsw;
++	m->vtotal = m->vsync_end + vbp;
++	m->clock = DIV_ROUND_CLOSEST(m->htotal * m->vtotal * 60, 1000);
++	m->flags = DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC;
++	m->type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED;
++	drm_mode_set_name(m);
++	drm_info(&k->drm, "UEFI DP mode " DRM_MODE_FMT "\n", DRM_MODE_ARG(m));
++	return 0;
++}
++
++/*
+  * Rebuild the mode that UEFI programmed. The DSI host timing registers count
+  * horizontal periods in lane byte clocks; HRZ_CTRL3 holds the active width in
+  * the same unit, which gives the byte clock / pixel clock ratio.
+@@ -326,6 +385,43 @@
+ 	unsigned int layer, ch, i;
+ 	u32 scr, smr;
+ 
++	if (k->dp_pipe) {
++		u32 size = ((dss_rd(k, DSS_DP_LDI0 + DP_LDI_HACT) & 0xffff) << 16) |
++			   (dss_rd(k, DSS_DP_LDI0 + DP_LDI_VACT) & 0xffff);
++
++		/* prefer the channel UEFI bound to OV1 */
++		for (ch = 0; ch < KIRIN_NUM_RCH; ch++)
++			if (dss_rd(k, DSS_MCTL_SYS + MCTL_RCH_OV_OEN(ch)) &
++			    MCTL_OV_OEN_OV1)
++				break;
++		/* otherwise the enabled channel whose DFC carries the DP size */
++		if (ch == KIRIN_NUM_RCH)
++			for (ch = 0; ch < KIRIN_NUM_RCH; ch++) {
++				if (ch == KIRIN_CURSOR_RCH || ch == 7)
++					continue;
++				if (!(dss_rd(k, kirin_rch[ch].dma + DMA_CH_CTL) & CH_CTL_EN))
++					continue;
++				if (dss_rd(k, kirin_rch[ch].dma + DFC_BASE + DFC_DISP_SIZE) == size)
++					break;
++			}
++		if (ch == KIRIN_NUM_RCH) {
++			for (i = 0; i < KIRIN_NUM_RCH; i++)
++				drm_err(&k->drm, "ch%u oen %#x ch_ctl %#x size %#x addr %#x\n", i,
++					dss_rd(k, DSS_MCTL_SYS + MCTL_RCH_OV_OEN(i)),
++					dss_rd(k, kirin_rch[i].dma + DMA_CH_CTL),
++					dss_rd(k, kirin_rch[i].dma + DFC_BASE + DFC_DISP_SIZE),
++					dss_rd(k, kirin_rch[i].dma + DMA_DATA_ADDR0));
++			drm_err(&k->drm, "no scanning channel for the DP pipe (size %#x)\n", size);
++			return -ENODEV;
++		}
++		drm_info(&k->drm, "DP pipe: firmware scans out RCH%u\n", ch);
++		for (layer = 0; layer < OV_NUM_LAYERS; layer++)
++			if (dss_rd(k, k->ovl + OV_LAYER(layer) + OV_LAYER_CFG) & BIT(0))
++				goto found;
++		layer = 0;		/* UEFI leaves layer 0 armed */
++		goto found;
++	}
++
+ 	for (layer = 0; layer < 7; layer++) {
+ 		ch = (sel >> (4 * (layer + 1))) & 0xf;
+ 		if (ch >= KIRIN_NUM_RCH)
+@@ -394,12 +490,12 @@
+ 
+ void kirin_mutex_lock(struct kirin_dss *k)
+ {
+-	dss_wr(k, DSS_MCTL_CTL0 + MCTL_CTL_MUTEX, 1);
++	dss_wr(k, k->mctl + MCTL_CTL_MUTEX, 1);
+ }
+ 
+ void kirin_mutex_unlock(struct kirin_dss *k)
+ {
+-	dss_wr(k, DSS_MCTL_CTL0 + MCTL_CTL_MUTEX, 0);
++	dss_wr(k, k->mctl + MCTL_CTL_MUTEX, 0);
+ }
+ 
+ /*
+@@ -476,6 +572,9 @@
+ 	if (ret || !new->visible)
+ 		return ret;
+ 
++	drm_dbg_kms(plane->dev, "AC plane: src=%dx%d crtc=%dx%d\n",
++		    (int)(new->src_w >> 16), (int)(new->src_h >> 16),
++		    crtc_state->mode.hdisplay, crtc_state->mode.vdisplay);
+ 	/* the firmware layer is programmed for a full-screen source */
+ 	if (new->src_x || new->src_y ||
+ 	    (new->src_w >> 16) != crtc_state->mode.hdisplay ||
+@@ -488,6 +587,344 @@
+ 	return 0;
+ }
+ 
++/*
++ * Route A: the RCH address register only latches once (at takeover), so the
++ * channel is pinned to one physically contiguous buffer (scan_dma) and every
++ * DRM flip is blitted into its cacheable (WB) alias instead of reprogramming
++ * the hardware.
++ */
++
++static void kirin_dp_blit(struct kirin_dss *k, struct drm_framebuffer *fb,
++			  void *dst_wb)
++{
++	struct drm_gem_dma_object *obj = drm_fb_dma_get_gem_obj(fb, 0);
++	dma_addr_t src_dma = obj ? obj->dma_addr + fb->offsets[0] : 0;
++	size_t src_size = (size_t)fb->height * fb->pitches[0];
++	unsigned int h = min_t(unsigned int, fb->height, 1080);
++	unsigned int w = min_t(unsigned int, fb->width, 1920);
++	const unsigned int dst_pitch = 1920 * 4;
++	const unsigned int cx = w / 2, cy = h / 2;
++	const u8 *src;
++	u8 *dst = dst_wb;
++	unsigned int y;
++	void *map;
++
++	if (!dst || !obj || !h || !w)
++		return;
++	map = memremap(src_dma, src_size, MEMREMAP_WB);
++	if (!map)
++		return;
++	src = map;
++	/*
++	 * The GEM buffer is a WC (non-cacheable) allocation, so the direct
++	 * map alias may hold stale lines: clean+invalidate before reading.
++	 */
++	dcache_clean_inval_poc((unsigned long)src,
++			       (unsigned long)src + src_size);
++	mutex_lock(&k->blit_lock);
++	for (y = 0; y < h; y++)
++		memcpy(dst + y * dst_pitch, src + y * fb->pitches[0], w * 4);
++	/* push the new frame out of the D-cache for the DSS DMA */
++	dcache_clean_poc((unsigned long)dst,
++			 (unsigned long)dst + (size_t)h * dst_pitch);
++	k->blit_count++;
++	k->last_src_dma = src_dma;
++	k->last_src_px = *(const u32 *)(src + cy * fb->pitches[0] + cx * 4);
++	k->last_dst_px = READ_ONCE(*(u32 *)(dst + cy * dst_pitch + cx * 4));
++	k->last_dram_px = k->last_dst_px;
++	if (!k->blit_logged && (k->last_src_px || k->last_dst_px)) {
++		k->blit_logged = true;
++		drm_info(&k->drm,
++			 "DP: first blit src %pad px %#x -> dst %#x (blit %llu)\n",
++			 &k->last_src_dma, k->last_src_px,
++			 k->last_dst_px, k->blit_count);
++	}
++	mutex_unlock(&k->blit_lock);
++	memunmap(map);
++}
++
++static unsigned long kirin_blit_delay(void)
++{
++	unsigned int ms = READ_ONCE(blit_interval_ms);
++
++	if (!ms)
++		ms = 16;
++	else if (ms > 1000)
++		ms = 1000;
++	return msecs_to_jiffies(ms);
++}
++
++/*
++ * Fallback refresher: Xorg (AccelMethod none, ShadowFB false) can draw into
++ * the front buffer without issuing a page flip, so re-blit the pinned
++ * framebuffer while it exists.  A cached 8 MB copy costs ~1 ms.
++ */
++static void kirin_blit_work(struct work_struct *work)
++{
++	struct kirin_dss *k = container_of(to_delayed_work(work),
++					   struct kirin_dss, blit_work);
++	struct drm_framebuffer *fb;
++	unsigned long flags;
++
++	spin_lock_irqsave(&k->pinned_lock, flags);
++	fb = k->pinned_fb;
++	if (fb)
++		drm_framebuffer_get(fb);
++	spin_unlock_irqrestore(&k->pinned_lock, flags);
++
++	if (fb && k->hw_on && k->scan_wb)
++		kirin_dp_blit(k, fb, k->scan_wb);
++	if (fb)
++		drm_framebuffer_put(fb);
++
++	spin_lock_irqsave(&k->pinned_lock, flags);
++	fb = k->pinned_fb;
++	spin_unlock_irqrestore(&k->pinned_lock, flags);
++	if (fb)
++		schedule_delayed_work(&k->blit_work, kirin_blit_delay());
++}
++
++/*
++ * Flip OVL0 layer 0 read-channel selector between the UEFI channel and the
++ * second read channel.  This keeps OVL0 layer 0 always enabled (avoiding the
++ * layer-off LDI underflow seen during bring-up) and toggles the source buffer
++ * atomically under the MCTL mutex.
++ */
++static void kirin_dp_dbuf_flip(struct kirin_dss *k, unsigned int ch)
++{
++	unsigned long flags;
++	u32 sel;
++
++	spin_lock_irqsave(&k->irq_lock, flags);
++	dss_wr(k, k->mctl + MCTL_CTL_MUTEX, 1);
++	sel = dss_rd(k, DSS_MCTL_SYS + MCTL_RCH_OV0_SEL);
++	sel &= ~(0xf << 4);		/* layer 0 read-channel nibble */
++	sel |= (ch & 0xf) << 4;
++	dss_wr(k, DSS_MCTL_SYS + MCTL_RCH_OV0_SEL, sel);
++	dss_wr(k, DSS_MCTL_SYS + MCTL_RCH_FLUSH_EN(ch), 1);
++	dss_wr(k, DSS_MCTL_SYS + MCTL_OV0_FLUSH_EN, 0xd);
++	dss_wr(k, k->mctl + MCTL_CTL_MUTEX, 0);
++	spin_unlock_irqrestore(&k->irq_lock, flags);
++	k->dbuf_flips++;
++}
++
++/*
++ * vblank-driven blitter: at each DP LDI VSYNC, flip to the buffer filled
++ * during the previous frame, then copy the next frame into the hidden buffer.
++ * The copy runs during active scanout on a buffer that is not being scanned,
++ * so the visible buffer is never partially overwritten.
++ */
++static int kirin_dp_blit_thread(void *data)
++{
++	struct kirin_dss *k = data;
++	u64 seen = atomic64_read(&k->blit_seq);
++	unsigned int front = k->ch;
++	bool copied = false;
++
++	while (!kthread_should_stop()) {
++		struct drm_framebuffer *fb;
++		unsigned long flags;
++		u8 *dst;
++		long ret;
++
++		ret = wait_event_interruptible_timeout(k->blit_wait,
++			atomic64_read(&k->blit_seq) != seen ||
++			kthread_should_stop(),
++			msecs_to_jiffies(100));
++		if (kthread_should_stop())
++			break;
++		if (ret <= 0)
++			continue;
++		seen = atomic64_read(&k->blit_seq);
++
++		if (!READ_ONCE(k->hw_on)) {
++			copied = false;
++			continue;
++		}
++
++		if (k->dp_dbuf && copied) {
++			unsigned int next = front == k->ch ? k->dbuf_ch : k->ch;
++
++			kirin_dp_dbuf_flip(k, next);
++			front = next;
++			copied = false;
++		}
++
++		spin_lock_irqsave(&k->pinned_lock, flags);
++		fb = k->pinned_fb;
++		if (fb)
++			drm_framebuffer_get(fb);
++		spin_unlock_irqrestore(&k->pinned_lock, flags);
++		if (!fb)
++			goto sync_seq;
++
++		dst = !k->dp_dbuf ? k->scan_wb :
++		      (front == k->ch ? k->dbuf_wb : k->scan_wb);
++		if (dst)
++			kirin_dp_blit(k, fb, dst);
++		drm_framebuffer_put(fb);
++		if (k->dp_dbuf)
++			copied = true;
++sync_seq:
++		/* swallow any vblank that arrived while copying: flip on the next one */
++		seen = atomic64_read(&k->blit_seq);
++	}
++	return 0;
++}
++
++/*
++ * Route A: allocate the pinned scanout buffer, map it write-back and point
++ * RCH2 at it once, while the first address write still latches.
++ */
++static void kirin_dp_scan_setup(struct kirin_dss *k,
++				const struct kirin_format *fmt, size_t size)
++{
++	const struct kirin_rch *r = &kirin_rch[k->ch];
++	dma_addr_t dma;
++	void *va;
++
++	va = dma_alloc_coherent(k->drm.dev, size, &dma, GFP_KERNEL);
++	if (!va) {
++		drm_err(&k->drm, "DP: no memory for the scanout buffer\n");
++		return;
++	}
++	k->scan_wb = memremap(dma, size, MEMREMAP_WB);
++	if (!k->scan_wb) {
++		drm_err(&k->drm, "DP: cannot map the scanout buffer\n");
++		dma_free_coherent(k->drm.dev, size, va, dma);
++		return;
++	}
++	memset(k->scan_wb, 0, size);
++	dcache_clean_poc((unsigned long)k->scan_wb,
++			 (unsigned long)k->scan_wb + size);
++	k->scan_dma = dma;
++
++	dss_wr(k, k->mctl + MCTL_CTL_MUTEX, 1);
++	dss_rmw(k, r->dma + DMA_CTRL, GENMASK(7, 3), DMA_CTRL_FMT(fmt->dma_fmt));
++	dss_wr(k, r->dma + DMA_DATA_ADDR0, lower_32_bits(dma));
++	dss_wr(k, r->dma + DMA_STRIDE0, 1920 * 4 / 16);
++	dss_rmw(k, r->dma + DFC_BASE + DFC_DISP_FMT, GENMASK(5, 1),
++		fmt->dfc_fmt << 1);
++	dss_wr(k, DSS_MCTL_SYS + MCTL_RCH_FLUSH_EN(k->ch), 1);
++	dss_wr(k, k->mctl + MCTL_CTL_MUTEX, 0);
++
++	drm_info(&k->drm, "DP: scanout pinned to %pad (WB %px)\n",
++		 &k->scan_dma, k->scan_wb);
++}
++
++
++/*
++ * Allocate and program a second full-screen read channel (RCH3) for double
++ * buffering.  The channel is configured but remains unselected: OVL0 layer 0
++ * continues to scan the original UEFI channel until the first VSYNC flip.
++ */
++static bool kirin_dp_dbuf_setup(struct kirin_dss *k,
++				const struct kirin_format *fmt, size_t size)
++{
++	unsigned int ch = KIRIN_DP_RCH;
++	const struct kirin_rch *r;
++	dma_addr_t dma;
++	void *va, *wb;
++	u32 oen, starty, sel;
++	u32 rd_addr, rd_ctl, rd_oen, rd_sel;
++	unsigned int i;
++
++	if (!k->dp_pipe || ch == k->ch)
++		return false;
++	r = &kirin_rch[ch];
++	va = dma_alloc_coherent(k->drm.dev, size, &dma, GFP_KERNEL);
++	if (!va) {
++		drm_err(&k->drm, "DP: no memory for the second scanout buffer\n");
++		return false;
++	}
++	wb = memremap(dma, size, MEMREMAP_WB);
++	if (!wb) {
++		drm_err(&k->drm, "DP: cannot map the second scanout buffer\n");
++		dma_free_coherent(k->drm.dev, size, va, dma);
++		return false;
++	}
++	memset(wb, 0, size);
++	dcache_clean_poc((unsigned long)wb, (unsigned long)wb + size);
++	k->dbuf_wb = wb;
++	k->dbuf_dma = dma;
++	k->dbuf_ch = ch;
++
++	oen = dss_rd(k, DSS_MCTL_SYS + MCTL_RCH_OV_OEN(k->ch));
++	starty = dss_rd(k, DSS_MCTL_SYS + MCTL_RCH_STARTY(k->ch));
++	sel = dss_rd(k, DSS_MCTL_SYS + MCTL_RCH_OV0_SEL);
++
++	/* open the module/channel clocks the takeover path never touched */
++	dss_wr(k, DSS_GLB + GLB_MODULE_CLK_SEL, 0x01800000);
++	dss_wr(k, DSS_DISP_GLB + MODULE_CORE_CLK_SEL, 0x00030000);
++	dss_wr(k, r->dma + DMA_CH_CLK_SEL, 0);
++	dss_wr(k, r->dma + DMA_FBCD_CTRL_GATE, 0xc);
++
++	dss_wr(k, k->mctl + MCTL_CTL_MUTEX, 1);
++	dss_wr(k, k->mctl + MCTL_CTL_MUTEX_RCH(ch), 1);
++	for (i = 0; i < r->smr_num; i++)
++		dss_wr(k, DSS_SMMU + SMMU_SMRX_NS(r->smr_first + i),
++		       SMMU_SMR_BYPASS);
++	dss_wr(k, r->dma + DMA_OFT_X0, 0);
++	dss_wr(k, r->dma + DMA_OFT_Y0, 0);
++	dss_wr(k, r->dma + DMA_OFT_X1, 1920 / 4 - 1);
++	dss_wr(k, r->dma + DMA_OFT_Y1, 1080 - 1);
++	dss_wr(k, r->dma + DMA_MASK0, 0);
++	dss_wr(k, r->dma + DMA_MASK1, 0);
++	dss_wr(k, r->dma + DMA_STRETCH_SIZE_VRT, 1080 - 1);
++	dss_wr(k, r->dma + DMA_CTRL, DMA_CTRL_FMT(fmt->dma_fmt));
++	dss_wr(k, r->dma + DMA_TILE_SCRAM, 0);
++	dss_wr(k, r->dma + DMA_DATA_ADDR0, lower_32_bits(dma));
++	dss_wr(k, r->dma + DMA_STRIDE0, 1920 * 4 / 16);
++	dss_wr(k, r->dma + DMA_STRETCH_STRIDE0, 0);
++	dss_wr(k, r->dma + DMA_BUF_BASE + DMA_BUF_CTRL, k->rch_buf_ctrl);
++	dss_wr(k, r->dma + DMA_CH_CTL, k->rch_ctl | CH_CTL_EN);
++	dss_wr(k, r->dma + DFC_BASE + DFC_DISP_SIZE,
++	       ((1920 - 1) << 16) | (1080 - 1));
++	dss_wr(k, r->dma + DFC_BASE + DFC_PIX_IN_NUM, 0);
++	dss_wr(k, r->dma + DFC_BASE + DFC_DISP_FMT, fmt->dfc_fmt << 1);
++	dss_wr(k, r->dma + DFC_BASE + DFC_CLIP_CTL_HRZ, 0);
++	dss_wr(k, r->dma + DFC_BASE + DFC_CLIP_CTL_VRZ, 0);
++	dss_wr(k, r->dma + DFC_BASE + DFC_CTL_CLIP_EN, 1);
++	dss_wr(k, r->dma + DFC_BASE + DFC_ICG_MODULE, 1);
++	dss_wr(k, r->dma + DFC_BASE + DFC_DITHER_ENABLE, 0);
++	dss_wr(k, r->dma + DFC_BASE + DFC_PADDING_CTL, 0);
++	dss_wr(k, r->dma + DFC_BASE + DFC_BITEXT_CTL, k->rch_bitext);
++	dss_wr(k, DSS_MCTL_SYS + MCTL_RCH_STARTY(ch), starty);
++	dss_wr(k, DSS_MCTL_SYS + MCTL_RCH_OV_OEN(ch), oen);
++	dss_wr(k, DSS_MCTL_SYS + MCTL_RCH_FLUSH_EN(ch), 1);
++	dss_wr(k, DSS_MCTL_SYS + MCTL_OV0_FLUSH_EN, 0xd);
++	dss_wr(k, k->mctl + MCTL_CTL_MUTEX, 0);
++
++	rd_addr = dss_rd(k, r->dma + DMA_DATA_ADDR0);
++	rd_ctl = dss_rd(k, r->dma + DMA_CH_CTL);
++	rd_oen = dss_rd(k, DSS_MCTL_SYS + MCTL_RCH_OV_OEN(ch));
++	rd_sel = dss_rd(k, DSS_MCTL_SYS + MCTL_RCH_OV0_SEL);
++	if (rd_addr != lower_32_bits(dma) || !(rd_ctl & CH_CTL_EN) ||
++	    rd_oen != oen ||
++	    (rd_sel & (0xf << 4)) != (sel & (0xf << 4))) {
++		drm_err(&k->drm,
++			"DP: RCH%u double buffer setup failed (%#x/%#x ctl %#x oen %#x/%#x sel %#x/%#x clk %#x/%#x), using single buffer\n",
++			ch, rd_addr, lower_32_bits(dma), rd_ctl, rd_oen, oen,
++			rd_sel, sel, dss_rd(k, r->dma + DMA_CH_CLK_SEL),
++			dss_rd(k, r->dma + DMA_FBCD_CTRL_GATE));
++		dss_wr(k, k->mctl + MCTL_CTL_MUTEX, 1);
++		dss_wr(k, DSS_MCTL_SYS + MCTL_RCH_OV_OEN(ch), 0);
++		dss_rmw(k, r->dma + DMA_CH_CTL, CH_CTL_EN, 0);
++		dss_wr(k, k->mctl + MCTL_CTL_MUTEX, 0);
++		k->dbuf_wb = NULL;
++		k->dbuf_dma = 0;
++		k->dbuf_ch = 0;
++		memunmap(wb);
++		dma_free_coherent(k->drm.dev, size, va, dma);
++		return false;
++	}
++	k->dp_dbuf = true;
++	drm_info(&k->drm,
++		 "DP: double buffer ready: front RCH%u %pad, back RCH%u %pad\n",
++		 k->ch, &k->scan_dma, ch, &k->dbuf_dma);
++	return true;
++}
++
+ static void kirin_plane_atomic_update(struct drm_plane *plane,
+ 				      struct drm_atomic_state *state)
+ {
+@@ -500,6 +937,25 @@
+ 	if (!new->visible || !fb || !k->hw_on)
+ 		return;
+ 
++	if (k->dp_pipe) {
++		struct drm_framebuffer *old = NULL;
++		unsigned long flags;
++
++		/* Route A: the vblank blitter picks up pinned_fb */
++		spin_lock_irqsave(&k->pinned_lock, flags);
++		if (k->pinned_fb != fb) {
++			old = k->pinned_fb;
++			k->pinned_fb = fb;
++			drm_framebuffer_get(fb);
++		}
++		spin_unlock_irqrestore(&k->pinned_lock, flags);
++		if (old)
++			drm_framebuffer_put(old);
++		if (!k->blit_task)
++			schedule_delayed_work(&k->blit_work, kirin_blit_delay());
++		return;
++	}
++
+ 	addr = drm_fb_dma_get_gem_addr(fb, new, 0);
+ 	fmt = kirin_find_format(fb->format->format);
+ 	if (k->primary_setup) {
+@@ -590,7 +1046,7 @@
+ 
+ 	for (i = 0; i < r->smr_num; i++)
+ 		dss_wr(k, DSS_SMMU + SMMU_SMRX_NS(r->smr_first + i), SMMU_SMR_BYPASS);
+-	dss_wr(k, DSS_MCTL_CTL0 + MCTL_CTL_MUTEX_RCH(ch), 1);
++	dss_wr(k, k->mctl + MCTL_CTL_MUTEX_RCH(ch), 1);
+ 
+ 	dss_wr(k, r->dma + DMA_OFT_X0, 0);
+ 	dss_wr(k, r->dma + DMA_OFT_Y0, 0);
+@@ -618,7 +1074,7 @@
+ 	dss_wr(k, r->dma + DFC_BASE + DFC_PADDING_CTL, 0);
+ 	dss_wr(k, r->dma + DFC_BASE + DFC_BITEXT_CTL, k->rch_bitext);
+ 
+-	i = DSS_OVL0 + OV_LAYER(layer);
++	i = k->ovl + OV_LAYER(layer);
+ 	dss_wr(k, i + OV_LAYER_POS, (dy << 16) | dx);
+ 	dss_wr(k, i + OV_LAYER_SIZE, ((dy + h - 1) << 16) | (dx + w - 1));
+ 	dss_wr(k, i + OV_LAYER_PATTERN_RGB, 0);
+@@ -628,12 +1084,14 @@
+ 	dss_wr(k, i + OV_LAYER_PEPOS, ((dy + h - 1) << 16) | (dx + w - 1));
+ 	dss_wr(k, i + OV_LAYER_CFG, 1);
+ 
+-	sel = dss_rd(k, DSS_MCTL_SYS + MCTL_RCH_OV0_SEL);
+-	sel &= ~(0xf << (4 * (layer + 1)));
+-	sel |= ch << (4 * (layer + 1));
+-	dss_wr(k, DSS_MCTL_SYS + MCTL_RCH_OV0_SEL, sel);
++	if (!k->dp_pipe) {	/* OV1 selectors keep 4.19's "no layer mapped" value */
++		sel = dss_rd(k, DSS_MCTL_SYS + MCTL_RCH_OV0_SEL);
++		sel &= ~(0xf << (4 * (layer + 1)));
++		sel |= ch << (4 * (layer + 1));
++		dss_wr(k, DSS_MCTL_SYS + MCTL_RCH_OV0_SEL, sel);
++	}
+ 	dss_wr(k, DSS_MCTL_SYS + MCTL_RCH_STARTY(ch), dy | (8 << 16));
+-	dss_wr(k, DSS_MCTL_SYS + MCTL_RCH_OV_OEN(ch), MCTL_OV_OEN_OV0);
++	dss_wr(k, DSS_MCTL_SYS + MCTL_RCH_OV_OEN(ch), k->ov_oen);
+ 	dss_wr(k, DSS_MCTL_SYS + MCTL_RCH_FLUSH_EN(ch), 1);
+ 	dss_wr(k, DSS_MCTL_SYS + MCTL_OV0_FLUSH_EN, 0xd);
+ }
+@@ -705,6 +1163,16 @@
+ /* ------------------------------------------------------------------------ */
+ /* CRTC */
+ 
++static void kirin_dp_irq_init(struct kirin_dss *k)
++{
++	/* match vendor dpe_interrupt_clear/unmask for the DP pipe */
++	dss_wr(k, DSS_GLB + GLB_DP_INT_CLR, ~0u);
++	dss_wr(k, DSS_DP_LDI0 + DP_LDI_INTS, ~0u);
++	dss_wr(k, DSS_GLB + GLB_DP_INT_MSK, 0xf7ff7fff);
++	dss_wr(k, DSS_DP_LDI0 + DP_LDI_INT_MSK,
++	       ~(u32)(DP_LDI_INT_UNFLOW | DP_LDI_INT_VSYNC));
++}
++
+ static void kirin_irq_mask(struct kirin_dss *k, u32 bits, bool mask)
+ {
+ 	unsigned long flags;
+@@ -712,22 +1180,39 @@
+ 
+ 	spin_lock_irqsave(&k->irq_lock, flags);
+ 	if (k->hw_on) {
+-		v = dsi_rd(k, MIPI_LDI_CPU_ITF_INT_MSK);
+-		v = mask ? v | bits : v & ~bits;
+-		dsi_wr(k, MIPI_LDI_CPU_ITF_INT_MSK, v);
++		if (k->dp_pipe) {
++			v = dss_rd(k, DSS_DP_LDI0 + DP_LDI_INT_MSK);
++			v = mask ? v | bits : v & ~bits;
++			dss_wr(k, DSS_DP_LDI0 + DP_LDI_INT_MSK, v);
++		} else {
++			v = dsi_rd(k, MIPI_LDI_CPU_ITF_INT_MSK);
++			v = mask ? v | bits : v & ~bits;
++			dsi_wr(k, MIPI_LDI_CPU_ITF_INT_MSK, v);
++		}
+ 	}
+ 	spin_unlock_irqrestore(&k->irq_lock, flags);
+ }
+ 
+ static int kirin_crtc_enable_vblank(struct drm_crtc *crtc)
+ {
+-	kirin_irq_mask(to_kirin(crtc->dev), LDI_INT_VSYNC, false);
++	struct kirin_dss *k = to_kirin(crtc->dev);
++
++	if (k->dp_pipe)
++		WRITE_ONCE(k->vblank_enabled, true);
++	kirin_irq_mask(k, LDI_INT_VSYNC, false);
+ 	return 0;
+ }
+ 
+ static void kirin_crtc_disable_vblank(struct drm_crtc *crtc)
+ {
+-	kirin_irq_mask(to_kirin(crtc->dev), LDI_INT_VSYNC, true);
++	struct kirin_dss *k = to_kirin(crtc->dev);
++
++	if (k->dp_pipe) {
++		WRITE_ONCE(k->vblank_enabled, false);
++		/* keep VSYNC unmasked: the blitter is driven by DP vblank */
++		return;
++	}
++	kirin_irq_mask(k, LDI_INT_VSYNC, true);
+ }
+ 
+ static int kirin_crtc_atomic_check(struct drm_crtc *crtc,
+@@ -738,9 +1223,19 @@
+ 
+ 	if (!cs->enable)
+ 		return 0;
+-	/* one mode: the panel's */
+-	if (!drm_mode_equal(&cs->mode, &k->fw_mode))
++	drm_dbg_kms(&k->drm, "AC crtc: out_dp=%d mode=%dx%d fw=%dx%d pmask=0x%x\n",
++		    k->output_dp, cs->mode.hdisplay, cs->mode.vdisplay,
++		    k->fw_mode.hdisplay, k->fw_mode.vdisplay, cs->plane_mask);
++	if (k->output_dp) {
++		/* reuse UEFI timing: accept by size, replace with fw_mode timing */
++		if (cs->mode.hdisplay != k->fw_mode.hdisplay ||
++		    cs->mode.vdisplay != k->fw_mode.vdisplay)
++			return -EINVAL;
++		drm_mode_copy(&cs->mode, &k->fw_mode);
++	} else if (!drm_mode_equal(&cs->mode, &k->fw_mode)) {
++		/* one mode: the panel's */
+ 		return -EINVAL;
++	}
+ 	/* the primary layer is never switched off while scanning out */
+ 	if (!(cs->plane_mask & drm_plane_mask(crtc->primary)))
+ 		return -EINVAL;
+@@ -764,18 +1259,32 @@
+ 	if (ret)
+ 		goto out;
+ 	kirin_dss_hw_init(k, m);
+-	kirin_edp_power_on(k);
+-	ret = kirin_dsi_on(k, m);
+-	if (ret) {
+-		kirin_edp_power_off(k);
+-		kirin_dss_power_off(k, k->off_level);
+-		goto out;
++	if (k->output_dp) {
++		/*
++		 * The DP path does not use the LDI embedded in the DSI0 block:
++		 * kirin_dss_hw_init() programmed the DP LDI at 0x7e000 instead,
++		 * and it is started by the first plane flush (k->ldi_pending).
++		 */
++		kirin_dp_ldi_disable(k);
++	} else {
++		kirin_edp_power_on(k);
++		ret = kirin_dsi_on(k, m);
++		if (ret) {
++			kirin_edp_power_off(k);
++			kirin_dss_power_off(k, k->off_level);
++			goto out;
++		}
++		kirin_edp_enable(k);
++		kirin_edp_read_edid(k);		/* cold start: not read at probe */
+ 	}
+-	kirin_edp_enable(k);
+-	kirin_edp_read_edid(k);		/* cold start: not read at probe */
+ 
+-	dsi_wr(k, MIPI_LDI_CPU_ITF_INTS, ~0u);
+-	dsi_wr(k, MIPI_LDI_CPU_ITF_INT_MSK, ~(u32)LDI_INT_UNFLOW);
++	if (k->dp_pipe) {
++		kirin_dp_irq_init(k);
++	} else {
++		dsi_wr(k, MIPI_LDI_CPU_ITF_INTS, ~0u);
++		dsi_wr(k, MIPI_LDI_CPU_ITF_INT_MSK,
++		       ~(u32)LDI_INT_UNFLOW);
++	}
+ 	k->hw_on = true;
+ 	k->fw_pipeline = false;
+ 	k->primary_setup = false;
+@@ -843,6 +1352,27 @@
+ 	struct kirin_dss *k = to_kirin(crtc->dev);
+ 	int level = clamp(READ_ONCE(power_off), KIRIN_OFF_NONE, KIRIN_OFF_ALL);
+ 
++	if (k->dp_pipe) {
++		struct drm_framebuffer *old;
++		unsigned long flags;
++
++		WRITE_ONCE(k->vblank_enabled, false);
++		cancel_delayed_work_sync(&k->blit_work);
++		spin_lock_irqsave(&k->pinned_lock, flags);
++		old = k->pinned_fb;
++		k->pinned_fb = NULL;
++		spin_unlock_irqrestore(&k->pinned_lock, flags);
++		if (old)
++			drm_framebuffer_put(old);
++		cancel_delayed_work_sync(&k->blit_work);
++	}
++	/*
++	 * The DP pipeline is UEFI's: the overlay registers are secure-only, so
++	 * powering the DSS domain down would lose them for good.
++	 */
++	if (k->dp_pipe)
++		level = KIRIN_OFF_NONE;
++
+ 	/* the UEFI framebuffer is only there to go back to until the first power cycle */
+ 	if (level == KIRIN_OFF_NONE && !k->fw_pipeline)
+ 		level = KIRIN_OFF_PANEL;
+@@ -862,8 +1392,15 @@
+ 			kirin_cursor_hide(k);
+ 			kirin_mutex_unlock(k);
+ 		}
+-		kirin_rch_restore_fw(k);
+-		drm_crtc_wait_one_vblank(crtc);
++		/*
++		 * The DP path keeps the UEFI pipeline: restoring the firmware
++		 * framebuffer here would drop the picture whenever the DRM client
++		 * cycles the CRTC during startup.
++		 */
++		if (!k->dp_pipe) {
++			kirin_rch_restore_fw(k);
++			drm_crtc_wait_one_vblank(crtc);
++		}
+ 		drm_crtc_vblank_off(crtc);
+ 	} else {
+ 		drm_crtc_vblank_off(crtc);
+@@ -882,7 +1419,8 @@
+ {
+ 	struct kirin_dss *k = to_kirin(crtc->dev);
+ 
+-	if (k->hw_on)
++	/* the DP path never reprograms RCH2/OVL: leave the MCTL mutex alone */
++	if (k->hw_on && !k->dp_pipe)
+ 		kirin_mutex_lock(k);
+ }
+ 
+@@ -912,6 +1450,28 @@
+ 	l410_perf_frame();
+ }
+ 
++static bool kirin_commit_needs_vblank(struct drm_atomic_state *state)
++{
++	struct drm_crtc *crtc;
++	struct drm_crtc_state *old_crtc_state, *new_crtc_state;
++	struct drm_plane *plane;
++	struct drm_plane_state *old_plane_state, *new_plane_state;
++	int i;
++
++	for_each_oldnew_crtc_in_state(state, crtc, old_crtc_state, new_crtc_state, i) {
++		if (drm_atomic_crtc_needs_modeset(new_crtc_state))
++			return true;
++	}
++
++	for_each_oldnew_plane_in_state(state, plane, old_plane_state, new_plane_state, i) {
++		if (old_plane_state->fb != new_plane_state->fb ||
++		    old_plane_state->crtc != new_plane_state->crtc)
++			return true;
++	}
++
++	return false;
++}
++
+ static void kirin_crtc_atomic_flush(struct drm_crtc *crtc,
+ 				    struct drm_atomic_state *state)
+ {
+@@ -920,11 +1480,15 @@
+ 	bool hw_on = k->hw_on;
+ 
+ 	if (hw_on) {
+-		kirin_mutex_unlock(k);
++		if (!k->dp_pipe)
++			kirin_mutex_unlock(k);
+ 		if (k->ldi_pending) {
+ 			/* first frame after power-up is programmed: start scanning out */
+ 			k->ldi_pending = false;
+-			kirin_ldi_enable(k);
++			if (k->dp_pipe)
++				kirin_dp_ldi_enable(k);
++			else
++				kirin_ldi_enable(k);
+ 			kirin_backlight_on_later(k, 50);
+ 		} else {
+ 			kirin_count_flip(k, crtc, state);
+@@ -934,7 +1498,9 @@
+ 	if (event) {
+ 		crtc->state->event = NULL;
+ 		spin_lock_irq(&crtc->dev->event_lock);
+-		if (hw_on && crtc->state->active && drm_crtc_vblank_get(crtc) == 0)
++		if (hw_on && crtc->state->active &&
++		    (event->base.file_priv || kirin_commit_needs_vblank(state)) &&
++		    drm_crtc_vblank_get(crtc) == 0)
+ 			drm_crtc_arm_vblank_event(crtc, event);
+ 		else
+ 			drm_crtc_send_vblank_event(crtc, event);
+@@ -1021,6 +1587,38 @@
+ 	ktime_t now = ktime_get();
+ 	u32 ints, msk;
+ 
++	if (k->dp_pipe) {
++		u32 raw, glb;
++
++		glb = dss_rd(k, DSS_GLB + GLB_DP_INTS);
++		if (glb)
++			dss_wr(k, DSS_GLB + GLB_DP_INTS, glb);
++		raw = dss_rd(k, DSS_DP_LDI0 + DP_LDI_INTS);
++		if (raw)
++			dss_wr(k, DSS_DP_LDI0 + DP_LDI_INTS, raw);
++		if (!raw && !glb)
++			return IRQ_NONE;
++		msk = dss_rd(k, DSS_DP_LDI0 + DP_LDI_INT_MSK);
++		ints = raw & ~msk;
++
++		if (ints & DP_LDI_INT_VSYNC) {
++			kirin_vblank_filter(k, now);
++			if (READ_ONCE(k->vblank_enabled))
++				drm_crtc_handle_vblank(&k->crtc);
++			atomic64_inc(&k->blit_seq);
++			wake_up_interruptible(&k->blit_wait);
++		}
++		if (ints & DP_LDI_INT_UNFLOW) {
++			spin_lock(&k->irq_lock);
++			dss_wr(k, DSS_DP_LDI0 + DP_LDI_INT_MSK,
++			       dss_rd(k, DSS_DP_LDI0 + DP_LDI_INT_MSK) |
++			       DP_LDI_INT_UNFLOW);
++			spin_unlock(&k->irq_lock);
++			k->underflows++;
++		}
++		return IRQ_HANDLED;
++	}
++
+ 	ints = dsi_rd(k, MIPI_LDI_CPU_ITF_INTS);
+ 	dsi_wr(k, MIPI_LDI_CPU_ITF_INTS, ints);
+ 	msk = dsi_rd(k, MIPI_LDI_CPU_ITF_INT_MSK);
+@@ -1058,6 +1656,9 @@
+ 	u32 v;
+ 	int ret;
+ 
++	if (k->dp_pipe)
++		return;		/* DSI-side recovery, meaningless for the DP LDI */
++
+ 	drm_err(&k->drm, "LDI underflow #%u, recovering\n", k->underflows);
+ 	kirin_dump_block(k, "RCH_DMA", kirin_rch[k->ch].dma, 0xe0);
+ 	kirin_dump_block(k, "OVL0", DSS_OVL0, 0x60);
+@@ -1206,7 +1807,7 @@
+ 	struct drm_debugfs_entry *entry = m->private;
+ 	struct kirin_dss *k = to_kirin(entry->dev);
+ 	const struct kirin_rch *r = &kirin_rch[k->ch];
+-	u32 l = DSS_OVL0 + OV_LAYER(k->layer);
++	u32 l = k->ovl + OV_LAYER(k->layer);
+ 
+ 	mutex_lock(&k->hw_lock);
+ 	seq_printf(m, "power %s%s, power-ups %lu, eDP link failures %lu\n",
+@@ -1214,6 +1815,9 @@
+ 		   k->power_cycles, k->link_failures);
+ 	seq_printf(m, "rch %u layer %u underflows %u vblanks %llu\n", k->ch,
+ 		   k->layer, k->underflows, drm_crtc_vblank_count(&k->crtc));
++	seq_printf(m, "blits %llu src %pad px %#x -> dst %#x dram %#x\n",
++		   k->blit_count, &k->last_src_dma, k->last_src_px,
++		   k->last_dst_px, k->last_dram_px);
+ 	if (!k->hw_on)
+ 		goto out;
+ 	seq_printf(m, "dma addr %08x stride %u ctrl %#x ch_ctl %#x oft %u,%u-%u,%u\n",
+@@ -1227,19 +1831,24 @@
+ 		   dss_rd(k, r->dma + DFC_BASE + DFC_CLIP_CTL_HRZ),
+ 		   dss_rd(k, r->dma + DFC_BASE + DFC_CTL_CLIP_EN));
+ 	seq_printf(m, "ov size %#x gcfg %#x layer pos %#x size %#x alpha %#x cfg %#x\n",
+-		   dss_rd(k, DSS_OVL0 + OV_SIZE), dss_rd(k, DSS_OVL0 + OV_GCFG),
++		   dss_rd(k, k->ovl + OV_SIZE), dss_rd(k, k->ovl + OV_GCFG),
+ 		   dss_rd(k, l + OV_LAYER_POS), dss_rd(k, l + OV_LAYER_SIZE),
+ 		   dss_rd(k, l + OV_LAYER_ALPHA_MODE), dss_rd(k, l + OV_LAYER_CFG));
+ 	seq_printf(m, "mctl sel %#x oen %#x mutex %#x flush_status %#x status %#x\n",
+ 		   dss_rd(k, DSS_MCTL_SYS + MCTL_RCH_OV0_SEL),
+ 		   dss_rd(k, DSS_MCTL_SYS + MCTL_RCH_OV_OEN(k->ch)),
+-		   dss_rd(k, DSS_MCTL_CTL0 + MCTL_CTL_MUTEX),
+-		   dss_rd(k, DSS_MCTL_CTL0 + MCTL_CTL_FLUSH_STATUS),
+-		   dss_rd(k, DSS_MCTL_CTL0 + MCTL_CTL_STATUS));
++		   dss_rd(k, k->mctl + MCTL_CTL_MUTEX),
++		   dss_rd(k, k->mctl + MCTL_CTL_FLUSH_STATUS),
++		   dss_rd(k, k->mctl + MCTL_CTL_STATUS));
+ 	seq_printf(m, "ldi ctrl %#x ints %#x msk %#x smmu scr %#x smr %#x\n",
+ 		   dsi_rd(k, MIPI_LDI_CTRL), dsi_rd(k, MIPI_LDI_CPU_ITF_INTS),
+ 		   dsi_rd(k, MIPI_LDI_CPU_ITF_INT_MSK), dss_rd(k, DSS_SMMU + SMMU_SCR),
+ 		   dss_rd(k, DSS_SMMU + SMMU_SMRX_NS(r->smr_first)));
++	if (k->dp_pipe)
++		seq_printf(m, "dp ldi ints %#x msk %#x, dbuf %d ch %u flips %llu\n",
++			   dss_rd(k, DSS_DP_LDI0 + DP_LDI_INTS),
++			   dss_rd(k, DSS_DP_LDI0 + DP_LDI_INT_MSK),
++			   k->dp_dbuf, k->dbuf_ch, k->dbuf_flips);
+ 	seq_printf(m, "crc glb %08x dbg %08x dispch %08x dsi %08x\n",
+ 		   dss_rd(k, DSS_GLB + 0x404), dss_rd(k, 0x11000),
+ 		   dss_rd(k, DSS_DISP_CH0 + 0x38), dsi_rd(k, 0x1a8));
+@@ -1356,7 +1965,8 @@
+ 
+ static void kirin_commit_cleanup(struct drm_atomic_state *state)
+ {
+-	drm_atomic_helper_wait_for_vblanks(state->dev, state);
++	if (kirin_commit_needs_vblank(state))
++		drm_atomic_helper_wait_for_vblanks(state->dev, state);
+ 	drm_atomic_helper_cleanup_planes(state->dev, state);
+ 	drm_atomic_helper_commit_cleanup_done(state);
+ 	drm_atomic_state_put(state);
+@@ -1443,7 +2053,8 @@
+ }
+ 
+ static const struct drm_mode_config_funcs kirin_mode_config_funcs = {
+-	.fb_create = drm_gem_fb_create,
++	/* dirty-fb support: Xorg front-buffer rendering reaches atomic_update */
++	.fb_create = drm_gem_fb_create_with_dirty,
+ 	.atomic_check = drm_atomic_helper_check,
+ 	.atomic_commit = kirin_atomic_commit,
+ 	.atomic_state_alloc = kirin_atomic_state_alloc,
+@@ -1465,6 +2076,8 @@
+ 	.minor = 0,
+ };
+ 
++extern int kirin990_dp_bind(struct drm_encoder *encoder);
++
+ static int kirin_modeset_init(struct kirin_dss *k)
+ {
+ 	struct drm_device *drm = &k->drm;
+@@ -1523,26 +2136,41 @@
+ 		return ret;
+ 	drm_crtc_helper_add(&k->crtc, &kirin_crtc_helper_funcs);
+ 
+-	ret = drmm_encoder_init(drm, &k->encoder, &kirin_encoder_funcs,
+-				DRM_MODE_ENCODER_DSI, NULL);
+-	if (ret)
+-		return ret;
+-	k->encoder.possible_crtcs = drm_crtc_mask(&k->crtc);
++	if (k->output_dp) {
++		ret = drmm_encoder_init(drm, &k->encoder, &kirin_encoder_funcs,
++					DRM_MODE_ENCODER_TMDS, NULL);
++		if (ret)
++			return ret;
++		k->encoder.possible_crtcs = drm_crtc_mask(&k->crtc);
++		/* dw-dp creates the DP connector; skip the eDP connector */
++	} else {
++		ret = drmm_encoder_init(drm, &k->encoder, &kirin_encoder_funcs,
++					DRM_MODE_ENCODER_DSI, NULL);
++		if (ret)
++			return ret;
++		k->encoder.possible_crtcs = drm_crtc_mask(&k->crtc);
+ 
+-	ret = drmm_connector_init(drm, &k->connector, &kirin_connector_funcs,
+-				  DRM_MODE_CONNECTOR_eDP, NULL);
+-	if (ret)
+-		return ret;
+-	drm_connector_helper_add(&k->connector, &kirin_connector_helper_funcs);
+-	k->connector.status = connector_status_connected;
+-	ret = drm_connector_attach_encoder(&k->connector, &k->encoder);
+-	if (ret)
+-		return ret;
++		ret = drmm_connector_init(drm, &k->connector, &kirin_connector_funcs,
++					  DRM_MODE_CONNECTOR_eDP, NULL);
++		if (ret)
++			return ret;
++		drm_connector_helper_add(&k->connector, &kirin_connector_helper_funcs);
++		k->connector.status = connector_status_connected;
++		ret = drm_connector_attach_encoder(&k->connector, &k->encoder);
++		if (ret)
++			return ret;
++	}
+ 
+ 	ret = drm_vblank_init(drm, 1);
+ 	if (ret)
+ 		return ret;
+ 
++	if (k->output_dp) {
++		ret = kirin990_dp_bind(&k->encoder);
++		if (ret)
++			return ret;
++	}
++
+ 	drm_mode_config_reset(drm);
+ 	return 0;
+ }
+@@ -1557,19 +2185,56 @@
+ 
+ 	if (dump_state)
+ 		kirin_dump_state(k);
+-	ret = kirin_read_fw_mode(k);
++	/*
++	 * Follow the display pipe UEFI enabled: it may drive DP through
++	 * MCTL_CTL0/OVL0 (W515 UEFI) or MCTL_CTL1/OVL1 (what 4.19 ends up
++	 * using).  The mutex and the RCH flush must go to that instance or the
++	 * channel updates never latch.
++	 */
++	if (k->dp_pipe) {
++		bool ctl0 = !!(dss_rd(k, DSS_MCTL_CTL0 + MCTL_CTL_EN));
++		bool ctl1 = !!(dss_rd(k, DSS_MCTL_CTL(1) + MCTL_CTL_EN));
++
++		drm_info(&k->drm, "UEFI pipes: MCTL_CTL0 %d, MCTL_CTL1 %d\n", ctl0, ctl1);
++		if (ctl0) {
++			k->mctl = DSS_MCTL_CTL0;
++			k->ovl = DSS_OVL0;
++			k->ov_oen = MCTL_OV_OEN_OV0;
++		} else {
++			k->mctl = DSS_MCTL_CTL(1);
++			k->ovl = DSS_OVL1;
++			k->ov_oen = MCTL_OV_OEN_OV1;
++		}
++		drm_info(&k->drm, "taking over MCTL %#x / OVL %#x (surface %#x)\n",
++			 k->mctl, k->ovl, dss_rd(k, k->ovl + OV_SIZE));
++	}
++
++	ret = k->dp_pipe ? kirin_read_fw_mode_dp(k) : kirin_read_fw_mode(k);
+ 	if (ret)
+ 		return dev_err_probe(k->drm.dev, ret, "can't read the firmware mode\n");
+ 	ret = kirin_find_fw_layer(k);
+ 	if (ret)
+ 		return ret;
+-	kirin_dsi_check_fw(k);
+-	kirin_edp_dump(k);
++	if (!k->dp_pipe) {
++		kirin_dsi_check_fw(k);
++		kirin_edp_dump(k);
++	}
+ 
+ 	k->smmu_scr = dss_rd(k, DSS_SMMU + SMMU_SCR) | SMMU_SCR_GLB_BYPASS;
+ 	k->hw_on = true;
+ 	k->fw_pipeline = true;
+ 	k->primary_setup = true;
++	if (k->dp_pipe) {
++		const struct kirin_format *fmt =
++			kirin_find_format(DRM_FORMAT_XRGB8888);
++
++		if (fmt) {
++			kirin_dp_scan_setup(k, fmt, 1920u * 1080u * 4u);
++			if (k->scan_wb)
++				kirin_dp_dbuf_setup(k, fmt, 1920u * 1080u * 4u);
++		}
++	}
++	drm_info(&k->drm, "DP: takeover done\n");
+ 	return 0;
+ }
+ 
+@@ -1578,7 +2243,7 @@
+ {
+ 	drm_info(&k->drm, "display not running (LDI off), will power it up from reset\n");
+ 	kirin_dsi_default_mode(k, &k->fw_mode);
+-	k->ch = KIRIN_PRIMARY_RCH;
++	k->ch = k->dp_pipe ? KIRIN_DP_RCH : KIRIN_PRIMARY_RCH;
+ 	k->layer = 0;
+ 	k->cursor_ch = KIRIN_CURSOR_RCH;
+ 	k->cursor_layer = 1;
+@@ -1605,13 +2270,23 @@
+ 		return PTR_ERR(k);
+ 	platform_set_drvdata(pdev, k);
+ 	spin_lock_init(&k->irq_lock);
++	spin_lock_init(&k->pinned_lock);
++	mutex_init(&k->blit_lock);
++	INIT_DELAYED_WORK(&k->blit_work, kirin_blit_work);
++	init_waitqueue_head(&k->blit_wait);
++	atomic64_set(&k->blit_seq, 0);
++	k->output_dp = of_property_read_bool(dev->of_node, "w515,output-dp");
++	k->dp_pipe = k->output_dp;
++	k->mctl = k->dp_pipe ? DSS_MCTL_CTL(1) : DSS_MCTL_CTL0;
++	k->ovl = k->dp_pipe ? DSS_OVL1 : DSS_OVL0;
++	k->ov_oen = k->dp_pipe ? MCTL_OV_OEN_OV1 : MCTL_OV_OEN_OV0;
+ 
+ 	k->base = devm_platform_ioremap_resource(pdev, 0);
+ 	if (IS_ERR(k->base))
+ 		return PTR_ERR(k->base);
+ 
+-	/* the DSI0/LDI interrupt carries the primary panel's vsync */
+-	k->irq = platform_get_irq(pdev, 3);
++	/* DSI0 LDI (index 3) for eDP; DP LDI is index 7 (GIC 388) */
++	k->irq = platform_get_irq(pdev, k->dp_pipe ? 7 : 3);
+ 	if (k->irq < 0)
+ 		return k->irq;
+ 
+@@ -1623,7 +2298,19 @@
+ 	ret = kirin_power_init(k);
+ 	if (ret)
+ 		return ret;
+-	running = dsi_rd(k, MIPI_LDI_CTRL) & LDI_EN;
++	/*
++	 * On W515 the panel is driven by the DP LDI at 0x7e000, not by the LDI
++	 * embedded in the DSI0 block, so the DSI enable bit says nothing.  When
++	 * UEFI lit the DP output we take the running pipeline over instead of
++	 * powering the DSS domain down: the overlay registers can only be
++	 * written by the secure world, so they must not be lost.
++	 */
++	running = k->dp_pipe ? !!(dss_rd(k, DSS_DP_LDI0 + DP_LDI_CTRL) & DP_LDI_EN)
++			     : !!(dsi_rd(k, MIPI_LDI_CTRL) & LDI_EN);
++	drm_info(&k->drm, "LDI state: dsi %d dp %#x (pipe %s)\n",
++		 !!(dsi_rd(k, MIPI_LDI_CTRL) & LDI_EN),
++		 dss_rd(k, DSS_DP_LDI0 + DP_LDI_CTRL),
++		 k->dp_pipe ? "DP" : "DSI0");
+ 
+ 	ret = kirin_dsi_init(k);
+ 	if (ret)
+@@ -1653,23 +2340,43 @@
+ 
+ 	/* mask everything but vsync/underflow before hooking the interrupt */
+ 	if (running) {
+-		dsi_wr(k, MIPI_LDI_CPU_ITF_INT_MSK, ~(u32)(LDI_INT_UNFLOW | LDI_INT_VSYNC));
+-		dsi_wr(k, MIPI_LDI_CPU_ITF_INTS, ~0u);
++		if (k->dp_pipe) {
++			kirin_dp_irq_init(k);
++		} else {
++			dsi_wr(k, MIPI_LDI_CPU_ITF_INT_MSK,
++			       ~(u32)(LDI_INT_UNFLOW | LDI_INT_VSYNC));
++			dsi_wr(k, MIPI_LDI_CPU_ITF_INTS, ~0u);
++		}
+ 	}
+ 	ret = devm_request_irq(dev, k->irq, kirin_dss_irq, running ? 0 : IRQF_NO_AUTOEN,
+ 			       "kirin-dss", k);
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = aperture_remove_all_conflicting_devices(kirin_drm_driver.name);
+-	if (ret)
+-		return ret;
++	if (k->dp_pipe) {
++		/* bring-up: keep simpledrm (and the UEFI fb it owns) alive */
++		drm_info(&k->drm, "DP: keeping simpledrm alive\n");
++	} else {
++		ret = aperture_remove_all_conflicting_devices(kirin_drm_driver.name);
++		if (ret)
++			return ret;
++	}
+ 
+ 	drm_debugfs_add_file(&k->drm, "kirin_state", kirin_state_show, NULL);
+ 	drm_debugfs_add_file(&k->drm, "kirin_frames", kirin_frames_show, NULL);
+ 	drm_debugfs_add_file(&k->drm, "kirin_edp", kirin_edp_show, NULL);
+ 	drm_debugfs_add_file(&k->drm, "kirin_dump", kirin_dump_show, NULL);
+ 
++	if (k->dp_pipe) {
++		k->blit_task = kthread_run(kirin_dp_blit_thread, k, "kirin-blit");
++		if (IS_ERR(k->blit_task)) {
++			drm_warn(&k->drm, "no blit thread: %pe\n", k->blit_task);
++			k->blit_task = NULL;
++		} else {
++			sched_set_fifo(k->blit_task);
++		}
++	}
++
+ 	if (rt_commit) {
+ 		struct kthread_worker *worker = kthread_run_worker(0, "kirin-commit");
+ 
+@@ -1698,6 +2405,23 @@
+ {
+ 	struct kirin_dss *k = platform_get_drvdata(pdev);
+ 
++	if (k->dp_pipe) {
++		struct drm_framebuffer *old;
++		unsigned long flags;
++
++		if (k->blit_task) {
++			kthread_stop(k->blit_task);
++			k->blit_task = NULL;
++		}
++		cancel_delayed_work_sync(&k->blit_work);
++		spin_lock_irqsave(&k->pinned_lock, flags);
++		old = k->pinned_fb;
++		k->pinned_fb = NULL;
++		spin_unlock_irqrestore(&k->pinned_lock, flags);
++		if (old)
++			drm_framebuffer_put(old);
++		cancel_delayed_work_sync(&k->blit_work);
++	}
+ 	if (selftest)
+ 		cancel_delayed_work_sync(&k->report_work);
+ 	drm_dev_unplug(&k->drm);
+@@ -1711,6 +2435,23 @@
+ {
+ 	struct kirin_dss *k = platform_get_drvdata(pdev);
+ 
++	if (k->dp_pipe) {
++		struct drm_framebuffer *old;
++		unsigned long flags;
++
++		if (k->blit_task) {
++			kthread_stop(k->blit_task);
++			k->blit_task = NULL;
++		}
++		cancel_delayed_work_sync(&k->blit_work);
++		spin_lock_irqsave(&k->pinned_lock, flags);
++		old = k->pinned_fb;
++		k->pinned_fb = NULL;
++		spin_unlock_irqrestore(&k->pinned_lock, flags);
++		if (old)
++			drm_framebuffer_put(old);
++		cancel_delayed_work_sync(&k->blit_work);
++	}
+ 	if (selftest)
+ 		cancel_delayed_work_sync(&k->report_work);
+ 	drm_atomic_helper_shutdown(&k->drm);
+diff -ruN '--exclude=.git' '--exclude=w515' '--exclude=*.bak*' l410_base/drivers/gpu/drm/hisilicon/kirin990/kirin990_drv.h oldtree_ref/drivers/gpu/drm/hisilicon/kirin990/kirin990_drv.h
+--- l410_base/drivers/gpu/drm/hisilicon/kirin990/kirin990_drv.h	2026-10-08 09:41:41.000000000 +0800
++++ oldtree_ref/drivers/gpu/drm/hisilicon/kirin990/kirin990_drv.h	2026-12-17 21:14:57.837474228 +0800
+@@ -10,6 +10,8 @@
+ #include <linux/kthread.h>
+ #include <linux/mutex.h>
+ #include <linux/spinlock.h>
++#include <linux/wait.h>
++#include <linux/atomic.h>
+ #include <linux/workqueue.h>
+ 
+ #include <drm/display/drm_dp_helper.h>
+@@ -47,6 +49,7 @@
+  */
+ #define KIRIN_PRIMARY_RCH		1
+ #define KIRIN_CURSOR_RCH		6
++#define KIRIN_DP_RCH			3	/* G0: the channel 4.19 uses for DP */
+ #define KIRIN_RCH_CTL_DEFAULT		0xf000
+ #define KIRIN_RCH_BUF_CTRL_DEFAULT	0xc
+ #define KIRIN_RCH_BITEXT_DEFAULT	0x2
+@@ -138,6 +141,35 @@
+ 	bool hw_on;			/* DSS registers are clocked and powered */
+ 	bool fw_pipeline;		/* still the pipeline UEFI set up */
+ 	bool ldi_pending;		/* start the LDI after the next plane flush */
++	/* the display pipe the CRTC scans out of (see kirin990_power.c) */
++	u32 mctl;			/* DSS_MCTL_CTL0 (DSI0) / DSS_MCTL_CTL(1) (DP) */
++	u32 ovl;			/* DSS_OVL0 / DSS_OVL1 */
++	u32 ov_oen;			/* MCTL_OV_OEN_OV0 / _OV1 */
++	bool dp_pipe;			/* scan out through the DP LDI, not DSI0 */
++	/* route A: pinned contiguous scanout buffer + cacheable alias */
++	void *scan_wb;			/* write-back alias of scan_dma */
++	dma_addr_t scan_dma;
++	/* route A: blit statistics + fallback refresher */
++	struct mutex blit_lock;		/* serialises blits */
++	u64 blit_count;
++	dma_addr_t last_src_dma;
++	u32 last_src_px;
++	u32 last_dst_px;
++	u32 last_dram_px;
++	bool blit_logged;
++	spinlock_t pinned_lock;		/* protects pinned_fb */
++	struct drm_framebuffer *pinned_fb;
++	struct delayed_work blit_work;
++	/* DP LDI vblank-driven blitter + RCH3 double buffer */
++	struct task_struct *blit_task;
++	wait_queue_head_t blit_wait;
++	atomic64_t blit_seq;
++	bool vblank_enabled;
++	bool dp_dbuf;
++	unsigned int dbuf_ch;
++	void *dbuf_wb;
++	dma_addr_t dbuf_dma;
++	u64 dbuf_flips;
+ 	int off_level;			/* KIRIN_OFF_* the display is powered down to */
+ 	struct regulator *media_supply, *vivobus_supply, *dss_supply;
+ 	struct clk_bulk_data *core_clks;
+@@ -162,6 +194,7 @@
+ 	struct drm_dp_aux aux;		/* DDC over the bridge's AUX channel */
+ 	const struct drm_edid *edid;	/* the panel's, applied in get_modes() */
+ 	bool edid_tried;
++	bool output_dp;		/* route DSS output to DP (W515) instead of DSI0 */
+ };
+ 
+ #define to_kirin(x) container_of(x, struct kirin_dss, drm)
+@@ -211,6 +244,9 @@
+ void kirin_dsi_off(struct kirin_dss *k);
+ void kirin_ldi_enable(struct kirin_dss *k);
+ void kirin_ldi_disable(struct kirin_dss *k);
++void kirin_dp_ldi_program(struct kirin_dss *k, const struct drm_display_mode *m);
++void kirin_dp_ldi_enable(struct kirin_dss *k);
++void kirin_dp_ldi_disable(struct kirin_dss *k);
+ u64 kirin_dsi_frame_ns(struct kirin_dss *k, const struct drm_display_mode *mode);
+ void kirin_dsi_default_mode(struct kirin_dss *k, struct drm_display_mode *mode);
+ 
+diff -ruN '--exclude=.git' '--exclude=w515' '--exclude=*.bak*' l410_base/drivers/gpu/drm/hisilicon/kirin990/kirin990_dsi.c oldtree_ref/drivers/gpu/drm/hisilicon/kirin990/kirin990_dsi.c
+--- l410_base/drivers/gpu/drm/hisilicon/kirin990/kirin990_dsi.c	2026-10-08 09:41:41.000000000 +0800
++++ oldtree_ref/drivers/gpu/drm/hisilicon/kirin990/kirin990_dsi.c	2026-12-12 01:08:17.541492216 +0800
+@@ -60,7 +60,7 @@
+ 
+ /*
+  * Host timing in lane byte clocks, from the vendor panel table: HSA, HBP, line
+- * time and active width (hsw 32, hbp 80, htotal 2320, hact 2160 pixels at the
++ * time and active width (hsw 32, hbp 80, htotal 2320, hact 1920 pixels at the
+  * panel's 207.76 MHz). Replaced by what UEFI programmed when it lit the panel.
+  */
+ static u32 dsi_hsa = 24, dsi_hbp = 60, dsi_hline = 1742, dsi_hact = 1622;
+@@ -224,21 +224,17 @@
+ /* the panel mode for a cold start (UEFI did not light the panel) */
+ void kirin_dsi_default_mode(struct kirin_dss *k, struct drm_display_mode *m)
+ {
+-	u32 hsw = DIV_ROUND_CLOSEST(dsi_hsa * 2160, dsi_hact);
+-	u32 hbp = DIV_ROUND_CLOSEST(dsi_hbp * 2160, dsi_hact);
+-	u32 htotal = DIV_ROUND_CLOSEST(dsi_hline * 2160, dsi_hact);
+-
++	/* W515 DP path: standard CEA 1920x1080@60 (dual-pixel) */
+ 	memset(m, 0, sizeof(*m));
+-	m->hdisplay = 2160;
+-	m->hsync_start = htotal - hsw - hbp;
+-	m->hsync_end = htotal - hbp;
+-	m->htotal = htotal;
+-	m->vdisplay = 1440;
+-	m->vsync_start = 1440 + dsi_vfp;
+-	m->vsync_end = 1440 + dsi_vfp + dsi_vsa;
+-	m->vtotal = 1440 + dsi_vfp + dsi_vsa + dsi_vbp;
+-	m->clock = DIV_ROUND_CLOSEST_ULL((u64)htotal * m->vtotal * USEC_PER_SEC,
+-					 kirin_dsi_frame_ns(k, m));
++	m->hdisplay = 1920;
++	m->hsync_start = 1920 + 88;	/* hfp 88 */
++	m->hsync_end = 1920 + 88 + 44;	/* hsync 44 */
++	m->htotal = 2200;
++	m->vdisplay = 1080;
++	m->vsync_start = 1080 + 4;	/* vfp 4 */
++	m->vsync_end = 1080 + 4 + 5;	/* vsync 5 */
++	m->vtotal = 1125;
++	m->clock = 148500;
+ 	m->flags = DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC;
+ 	m->type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED;
+ 	drm_mode_set_name(m);
+diff -ruN '--exclude=.git' '--exclude=w515' '--exclude=*.bak*' l410_base/drivers/gpu/drm/hisilicon/kirin990/kirin990_dss_regs.h oldtree_ref/drivers/gpu/drm/hisilicon/kirin990/kirin990_dss_regs.h
+--- l410_base/drivers/gpu/drm/hisilicon/kirin990/kirin990_dss_regs.h	2026-10-08 09:41:41.000000000 +0800
++++ oldtree_ref/drivers/gpu/drm/hisilicon/kirin990/kirin990_dss_regs.h	2026-12-17 21:21:02.372195701 +0800
+@@ -95,6 +95,7 @@
+ #define MCTL_OV0_FLUSH_EN		0x128
+ #define MCTL_RCH_OV_OEN(ch)		(0x160 + 4 * (ch))
+ #define   MCTL_OV_OEN_OV0		BIT(8)
++#define   MCTL_OV_OEN_OV1		BIT(9)
+ #define MCTL_RCH_OV0_SEL		0x180
+ #define MCTL_RCH_OV0_SEL1		0x190
+ #define MCTL_RCH_STARTY(ch)		(0x1c0 + 4 * (ch))
+@@ -123,6 +124,10 @@
+ #define DSS_GLB				0x12000
+ #define GLB_CPU_PDP_INTS		0x224
+ #define GLB_CPU_PDP_INT_MSK		0x228
++/* vendor DP-pipe GLB interrupt pair (dpe_interrupt_unmask w2 == 1) */
++#define GLB_DP_INT_CLR			0x22c
++#define GLB_DP_INTS			0x244
++#define GLB_DP_INT_MSK			0x248
+ #define GLB_MODULE_CLK_SEL		0x300
+ 
+ /* ---- debug interrupts: RCH0-7 status/mask pairs from 0x254 ---- */
+@@ -250,6 +255,7 @@
+ 
+ /* ---- overlay compositor OVL0 (8 layers) ---- */
+ #define DSS_OVL0			0x60000
++#define DSS_OVL1			0x60400
+ #define OV_SIZE				0x000
+ #define OV_BG_COLOR_RGB			0x004
+ #define OV_BG_COLOR_A			0x008
+@@ -292,4 +298,21 @@
+ #define SMMU_SMRX_NS(n)			(0x020 + 4 * (n))
+ #define   SMMU_SMR_BYPASS		BIT(0)
+ 
++/* ---- DP display path (SDP): its own output formatter at 0x7e000 ---- */
++#define DSS_DP_LDI0			0x7e000	/* LDI1 is 0x7f000 */
++#define DSS_PIPE_SW_DP			0xbe080	/* pipe switch, DP instance */
++#define DP_LDI_HFP_HBP			0x000	/* HFP | HBP << 16	*/
++#define DP_LDI_HSW			0x004	/* HSYNC - 1		*/
++#define DP_LDI_HACT			0x008	/* HACT - 1		*/
++#define DP_LDI_VFP_VBP			0x00c	/* VFP | VBP << 16	*/
++#define DP_LDI_VSW			0x010	/* VSYNC - 1		*/
++#define DP_LDI_VACT			0x014	/* VACT - 1		*/
++#define DP_LDI_CTRL			0x024
++#define   DP_LDI_EN			BIT(0)
++#define DP_LDI_INTS			0x248
++#define DP_LDI_INT_MSK			0x24c
++/* DP LDI shares the DSI LDI interrupt bit layout (see LDI_INT_* above). */
++#define   DP_LDI_INT_VSYNC		LDI_INT_VSYNC
++#define   DP_LDI_INT_UNFLOW		LDI_INT_UNFLOW
++
+ #endif /* __KIRIN990_DSS_REGS_H__ */
+diff -ruN '--exclude=.git' '--exclude=w515' '--exclude=*.bak*' l410_base/drivers/gpu/drm/hisilicon/kirin990/kirin990_power.c oldtree_ref/drivers/gpu/drm/hisilicon/kirin990/kirin990_power.c
+--- l410_base/drivers/gpu/drm/hisilicon/kirin990/kirin990_power.c	2026-10-08 09:41:41.000000000 +0800
++++ oldtree_ref/drivers/gpu/drm/hisilicon/kirin990/kirin990_power.c	2026-12-12 03:53:34.634201908 +0800
+@@ -123,23 +123,35 @@
+ 	drm_info(&k->drm, "DSS core clock %lu Hz, mmbuf %lu Hz\n", k->pri_rate, k->mmbuf_rate);
+ 
+ 	/* in dpe_on() order: media domain, clocks, DSS domain */
+-	ret = kirin_supply_enable(k, k->media_supply, "media");
+-	if (ret)
+-		return ret;
+-	ret = kirin_supply_enable(k, k->vivobus_supply, "vivobus");
+-	if (ret)
+-		return ret;
+-	ret = clk_bulk_prepare_enable(k->num_core_clks, k->core_clks);
+-	if (ret)
+-		return dev_err_probe(dev, ret, "DSS clocks\n");
+-	if (k->dss_supply) {
++	if (!k->output_dp) {
++		ret = kirin_supply_enable(k, k->media_supply, "media");
++		if (ret)
++			return ret;
++		ret = kirin_supply_enable(k, k->vivobus_supply, "vivobus");
++		if (ret)
++			return ret;
++	} else {
++		drm_info(&k->drm, "DP: leaving UEFI's media/vivobus supplies alone\n");
++	}
++	if (!k->output_dp) {
++		ret = clk_bulk_prepare_enable(k->num_core_clks, k->core_clks);
++		if (ret)
++			return dev_err_probe(dev, ret, "DSS clocks\n");
++	} else {
++		drm_info(&k->drm, "DP: leaving UEFI's DSS clocks alone\n");
++	}
++	if (k->dss_supply && !k->output_dp) {
+ 		ret = regulator_enable(k->dss_supply);
+ 		if (ret)
+ 			return dev_err_probe(dev, ret, "DSS supply\n");
++	} else if (k->output_dp) {
++		drm_info(&k->drm, "DP: leaving UEFI's DSS supply alone\n");
++	}
++	if (!k->output_dp) {
++		ret = clk_bulk_prepare_enable(k->num_dsi_clks, k->dsi_clks);
++		if (ret)
++			return dev_err_probe(dev, ret, "DSI clocks\n");
+ 	}
+-	ret = clk_bulk_prepare_enable(k->num_dsi_clks, k->dsi_clks);
+-	if (ret)
+-		return dev_err_probe(dev, ret, "DSI clocks\n");
+ 	return 0;
+ }
+ 
+@@ -371,16 +383,38 @@
+ 	for (i = 0; i < ARRAY_SIZE(kirin_clk_gating); i++)
+ 		dss_wr(k, kirin_clk_gating[i].off, kirin_clk_gating[i].val);
+ 
++	if (k->dp_pipe) {
++		/*
++		 * vendor dss_inner_clk_sdp_enable(): the DP pipe has clock gates
++		 * the DSI0 path does not cover -- 0x60748 is OVL1's (without it
++		 * the OVL1 registers read back as zero and the DP LDI starves).
++		 */
++		dss_wr(k, DSS_OVL1 + OV8_CLK_SEL, 0);	/* 0x60748 */
++		dss_wr(k, DSS_DP_LDI0 + 0x258, 0xe);
++		dss_wr(k, DSS_PIPE_SW_DP + 0x24, 0);	/* 0xbe0a4 */
++		dss_wr(k, DSS_PIPE_SW_DP + 0x64, 0);	/* 0xbe0e4 */
++		dss_wr(k, 0xc2014, 0);
++		dss_wr(k, 0xce05c, 0);
++	}
++
+ 	/* dpe_init() for the primary display */
+ 	kirin_init_dbuf(k, m);
+ 	dss_wr(k, DSS_DISP_CH0 + DISP_CH_IMG_SIZE_BEF_SR, size);
+ 	dss_wr(k, DSS_DISP_CH0 + DISP_CH_IMG_SIZE_AFT_SR, size);
+ 	dss_wr(k, DSS_DISP_CH0 + DISP_CH_IMG_SIZE_AFT_IFBCSW, size);
+ 	kirin_init_dpp_bypass(k);
+-	dss_rmw(k, DSS_PIPE_SW_DSI0 + PIPE_SW_SIG_CTRL, 0xff, 1);
+-	dss_rmw(k, DSS_PIPE_SW_DSI0 + SW_POS_CTRL_SIG_EN, BIT(0), 1);
+-	dss_rmw(k, DSS_PIPE_SW_DSI0 + PIPE_SW_DAT_CTRL, 0xff, 1);
+-	dss_rmw(k, DSS_PIPE_SW_DSI0 + SW_POS_CTRL_DAT_EN, BIT(0), 1);
++	if (k->dp_pipe) {
++		/* pipe switch, DP instance: the values 4.19 leaves in it */
++		dss_wr(k, DSS_PIPE_SW_DP + 0x10, 2);
++		dss_wr(k, DSS_PIPE_SW_DP + 0x14, 1);
++		dss_wr(k, DSS_PIPE_SW_DP + 0x18, 2);
++		dss_wr(k, DSS_PIPE_SW_DP + 0x1c, 1);
++	} else {
++		dss_rmw(k, DSS_PIPE_SW_DSI0 + PIPE_SW_SIG_CTRL, 0xff, 1);
++		dss_rmw(k, DSS_PIPE_SW_DSI0 + SW_POS_CTRL_SIG_EN, BIT(0), 1);
++		dss_rmw(k, DSS_PIPE_SW_DSI0 + PIPE_SW_DAT_CTRL, 0xff, 1);
++		dss_rmw(k, DSS_PIPE_SW_DSI0 + SW_POS_CTRL_DAT_EN, BIT(0), 1);
++	}
+ 	dss_rmw(k, DSS_DISP_GLB + DPPSW_SIG_CTRL, GENMASK(23, 0), 0x20101);
+ 	dss_rmw(k, DSS_DISP_GLB + DPPSW_DAT_CTRL, GENMASK(23, 0), 0x20101);
+ 	dss_rmw(k, DSS_DISP_GLB + IFBCSW_SIG_CTRL, GENMASK(15, 0), 0x403);
+@@ -397,40 +431,67 @@
+ 	dss_rmw(k, DSS_SMMU + SMMU_LP_CTRL, BIT(0), BIT(0));
+ 	dss_rmw(k, DSS_SMMU + SMMU_CB_TTBCR, BIT(0), BIT(0));
+ 
+-	/* hisi_dss_mctl_on(): MCTL0 drives OV0 into interface 0 (DSI0), video mode */
+-	dss_wr(k, DSS_MCTL_CTL0 + MCTL_CTL_EN, 1);
+-	dss_wr(k, DSS_MCTL_CTL0 + MCTL_CTL_MUTEX_ITF, 1);
+-	dss_wr(k, DSS_MCTL_CTL0 + MCTL_CTL_DBG, 0x00b13a00);
+-	dss_wr(k, DSS_MCTL_CTL0 + MCTL_CTL_TOP, 2);
++	/*
++	 * hisi_dss_mctl_on(): MCTLn drives OVLn.  DSI0 uses CTL0/OVL0 with
++	 * MUTEX_ITF 1 / TOP 2; the DP path uses CTL1/OVL1 with MUTEX_ITF 2 /
++	 * TOP 3, the values measured on the working 4.19 DP pipeline.
++	 */
++	dss_wr(k, k->mctl + MCTL_CTL_EN, 1);
++	dss_wr(k, k->mctl + MCTL_CTL_MUTEX_ITF, k->dp_pipe ? 2 : 1);
++	dss_wr(k, k->mctl + MCTL_CTL_DBG, 0x00b13a00);
++	dss_wr(k, k->mctl + MCTL_CTL_TOP, k->dp_pipe ? 3 : 2);
+ 
+ 	/*
+ 	 * When the DSS kept its registers (power_off < 3), UEFI's channel is
+ 	 * still set up: take every channel but ours off OV0.
+ 	 */
+ 	for (i = 0; i < KIRIN_NUM_RCH; i++) {
+-		if (i == KIRIN_PRIMARY_RCH || i == k->cursor_ch)
++		if (i == k->ch || i == k->cursor_ch)
+ 			continue;
+ 		dss_wr(k, DSS_MCTL_SYS + MCTL_RCH_OV_OEN(i), 0);
+-		dss_wr(k, DSS_MCTL_CTL0 + MCTL_CTL_MUTEX_RCH(i), 0);
++		dss_wr(k, k->mctl + MCTL_CTL_MUTEX_RCH(i), 0);
+ 		dss_rmw(k, kirin_rch[i].dma + DMA_CH_CTL, CH_CTL_EN, 0);
+ 	}
+ 
+-	/* hisi_ov_base_config(): OV0 background, no layers yet */
+-	dss_wr(k, DSS_MCTL_CTL0 + MCTL_CTL_MUTEX_DBUF, 1);
+-	dss_wr(k, DSS_MCTL_CTL0 + MCTL_CTL_MUTEX_OV, 1);
+-	dss_wr(k, DSS_OVL0 + OV8_REG_DEFAULT, 1);
+-	dss_wr(k, DSS_OVL0 + OV8_REG_DEFAULT, 0);
+-	dss_wr(k, DSS_OVL0 + OV8_BLOCK_DBG, 0x4);
+-	dss_wr(k, DSS_OVL0 + OV_SIZE, size);
+-	dss_wr(k, DSS_OVL0 + OV_BG_COLOR_RGB, 0);
+-	dss_wr(k, DSS_OVL0 + OV_BG_COLOR_A, 0x3ff);
+-	dss_wr(k, DSS_OVL0 + OV_DST_STARTPOS, 0);
+-	dss_wr(k, DSS_OVL0 + OV_DST_ENDPOS, size);
+-	dss_rmw(k, DSS_OVL0 + OV_GCFG, BIT(0) | BIT(16), BIT(0) | BIT(16));
+-	dss_rmw(k, DSS_OVL0 + OV8_BLOCK_SIZE, GENMASK(30, 16), 0x7fff << 16);
+-	dss_wr(k, DSS_MCTL_SYS + MCTL_RCH_OV0_SEL, 0xfffffffe);
++	/* hisi_ov_base_config(): OVn background, no layers yet */
++	if (k->dp_pipe)
++		dss_wr(k, k->mctl + MCTL_CTL_MUTEX, 1);
++	dss_wr(k, k->mctl + MCTL_CTL_MUTEX_DBUF, 1);
++	dss_wr(k, k->mctl + MCTL_CTL_MUTEX_OV, 1);
++	dss_wr(k, k->ovl + OV8_REG_DEFAULT, 1);
++	dss_wr(k, k->ovl + OV8_REG_DEFAULT, 0);
++	dss_wr(k, k->ovl + OV8_BLOCK_DBG, 0x4);
++	dss_wr(k, k->ovl + OV_SIZE, size);
++	dss_wr(k, k->ovl + OV_BG_COLOR_RGB, 0);
++	dss_wr(k, k->ovl + OV_BG_COLOR_A, 0x3ff);
++	dss_wr(k, k->ovl + OV_DST_STARTPOS, 0);
++	dss_wr(k, k->ovl + OV_DST_ENDPOS, size);
++	dss_rmw(k, k->ovl + OV_GCFG, BIT(0) | BIT(16), BIT(0) | BIT(16));
++	dss_rmw(k, k->ovl + OV8_BLOCK_SIZE, GENMASK(30, 16), 0x7fff << 16);
++	dss_wr(k, DSS_MCTL_SYS + MCTL_RCH_OV0_SEL, k->dp_pipe ? 0xffffffff : 0xfffffffe);
+ 	dss_wr(k, DSS_MCTL_SYS + MCTL_RCH_OV0_SEL1, 0xf);
+ 	dss_wr(k, DSS_MCTL_SYS + MCTL_OV0_FLUSH_EN, 0xd);
++	if (k->dp_pipe) {
++		u32 probe;
++
++		dss_wr(k, k->mctl + MCTL_CTL_MUTEX, 0);
++		/* bring-up self test: are the OVL1 registers writable at all? */
++		dss_wr(k, DSS_OVL1 + 0x100, 0x5a5a5a5a);
++		probe = dss_rd(k, DSS_OVL1 + 0x100);
++		drm_info(&k->drm,
++			 "DP pipe: ovl %#x probe %#x, clk ovl0 %#x ovl1 %#x ovl2 %#x ovl3 %#x, sw %#x %#x %#x\n",
++			 k->ovl, probe,
++			 dss_rd(k, DSS_OVL0 + OV8_CLK_SEL),
++			 dss_rd(k, DSS_OVL1 + OV8_CLK_SEL),
++			 dss_rd(k, DSS_OVL2 + OV8_CLK_SEL),
++			 dss_rd(k, DSS_OVL3 + OV2_CLK_SEL),
++			 dss_rd(k, DSS_PIPE_SW_DP + 0x24),
++			 dss_rd(k, DSS_PIPE_SW_DP + 0x64),
++			 dss_rd(k, DSS_DP_LDI0 + 0x258));
++	}
++
++	if (k->dp_pipe)
++		kirin_dp_ldi_program(k, m);
+ }
+ 
+ /*
+@@ -443,10 +504,63 @@
+ {
+ 	const struct drm_display_mode *m = &k->fw_mode;
+ 
+-	k->ch = KIRIN_PRIMARY_RCH;
++	k->ch = k->dp_pipe ? KIRIN_DP_RCH : KIRIN_PRIMARY_RCH;
+ 	k->layer = 0;
+ 	k->smmu_translate = false;
+ 	kirin_layer_program(k, k->ch, k->layer, addr, pitch, fmt, 0, m->hdisplay,
+ 			    m->vdisplay, 0, 0, OV_ALPHA_OPAQUE);
+ }
+ 
++/*
++ * The DP display path has its own output formatter ("DP LDI") at DSS+0x7e000,
++ * separate from the LDI embedded in the DSI0 block.  The vendor programs it in
++ * dpe_init()/set_reg_for_dp_ldi() and enables it from the DPTX video-enable
++ * path (enable_dp_ldi()).  The raster layout and the static part below are the
++ * values measured on the working 4.19 + rtd2172 1920x1080@60 pipeline.
++ */
++void kirin_dp_ldi_program(struct kirin_dss *k, const struct drm_display_mode *m)
++{
++	static const struct dss_reg_val misc[] = {
++		{ 0x018, 0x00000000 }, { 0x028, 0x00000001 },
++		{ 0x02c, 0x00000000 }, { 0x030, 0x00000002 },
++		{ 0x034, 0x00000100 }, { 0x038, 0x00000000 },
++		{ 0x03c, 0x00003003 }, { 0x040, 0x00080080 },
++		{ 0x054, 0x00000008 }, { 0x058, 0x00000008 },
++		{ 0x05c, 0x00000001 }, { 0x060, 0x00000001 },
++		{ 0x064, 0x00000001 }, { 0x074, 0x3ff00000 },
++		{ 0x078, 0x000ffc00 }, { 0x07c, 0x000003ff },
++		{ 0x084, 0x00000003 }, { 0x088, 0x00000003 },
++		{ 0x09c, 0x00000001 }, { 0x11c, 0x0000012c },
++		{ 0x120, 0x00000109 }, { 0x12c, 0x00000006 },
++	};
++	u32 hfp = m->hsync_start - m->hdisplay;
++	u32 hbp = m->htotal - m->hsync_end;
++	u32 hsw = m->hsync_end - m->hsync_start;
++	u32 vfp = m->vsync_start - m->vdisplay;
++	u32 vbp = m->vtotal - m->vsync_end;
++	u32 vsw = m->vsync_end - m->vsync_start;
++	unsigned int i;
++
++	dss_wr(k, DSS_DP_LDI0 + DP_LDI_HFP_HBP, (hbp << 16) | hfp);
++	dss_wr(k, DSS_DP_LDI0 + DP_LDI_HSW, hsw - 1);
++	dss_wr(k, DSS_DP_LDI0 + DP_LDI_HACT, m->hdisplay - 1);
++	dss_wr(k, DSS_DP_LDI0 + DP_LDI_VFP_VBP, (vbp << 16) | vfp);
++	dss_wr(k, DSS_DP_LDI0 + DP_LDI_VSW, vsw - 1);
++	dss_wr(k, DSS_DP_LDI0 + DP_LDI_VACT, m->vdisplay - 1);
++	dss_wr(k, DSS_DP_LDI0 + 0x050, vfp);
++	for (i = 0; i < ARRAY_SIZE(misc); i++)
++		dss_wr(k, DSS_DP_LDI0 + misc[i].off, misc[i].val);
++	/* started together with the first frame (kirin_crtc_atomic_flush) */
++	dss_wr(k, DSS_DP_LDI0 + DP_LDI_CTRL, 0);
++}
++
++void kirin_dp_ldi_enable(struct kirin_dss *k)
++{
++	/* 0xec1: enable plus the fixed bits 4.19 leaves set */
++	dss_wr(k, DSS_DP_LDI0 + DP_LDI_CTRL, 0xec1);
++}
++
++void kirin_dp_ldi_disable(struct kirin_dss *k)
++{
++	dss_wr(k, DSS_DP_LDI0 + DP_LDI_CTRL, 0);
++}
+diff -ruN '--exclude=.git' '--exclude=w515' '--exclude=*.bak*' l410_base/drivers/gpu/drm/hisilicon/kirin990/Makefile oldtree_ref/drivers/gpu/drm/hisilicon/kirin990/Makefile
+--- l410_base/drivers/gpu/drm/hisilicon/kirin990/Makefile	2026-10-08 09:41:41.000000000 +0800
++++ oldtree_ref/drivers/gpu/drm/hisilicon/kirin990/Makefile	2026-12-11 21:23:53.793208056 +0800
+@@ -1,3 +1,4 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+-kirin990-drm-y := kirin990_drv.o kirin990_power.o kirin990_dsi.o kirin990_edp.o
++kirin990-drm-y := kirin990_drv.o kirin990_power.o kirin990_dsi.o kirin990_edp.o kirin990_dp.o
++kirin990-drm-y += ../../bridge/synopsys/dw-dp.o
+ obj-$(CONFIG_DRM_KIRIN990) += kirin990-drm.o
+diff -ruN '--exclude=.git' '--exclude=w515' '--exclude=*.bak*' l410_base/drivers/gpu/drm/panfrost/panfrost_drv.c oldtree_ref/drivers/gpu/drm/panfrost/panfrost_drv.c
+--- l410_base/drivers/gpu/drm/panfrost/panfrost_drv.c	2026-10-08 09:41:41.000000000 +0800
++++ oldtree_ref/drivers/gpu/drm/panfrost/panfrost_drv.c	2026-12-16 21:56:12.911550536 +0800
+@@ -896,6 +896,7 @@
+ 	.supplies_are_switches = true,
+ 	.num_pm_domains = 1,
+ 	.vendor_quirk = panfrost_gpu_hisi_kirin990_quirk,
++	.gpu_quirks = BIT(GPU_QUIRK_FORCE_AARCH64_PGTABLE),
+ };
+ 
+ static const char * const mediatek_pm_domains[] = { "core0", "core1", "core2",
+diff -ruN '--exclude=.git' '--exclude=w515' '--exclude=*.bak*' l410_base/drivers/gpu/drm/panfrost/panfrost_gpu.c oldtree_ref/drivers/gpu/drm/panfrost/panfrost_gpu.c
+--- l410_base/drivers/gpu/drm/panfrost/panfrost_gpu.c	2026-10-08 09:41:41.000000000 +0800
++++ oldtree_ref/drivers/gpu/drm/panfrost/panfrost_gpu.c	2026-12-17 20:27:07.635895228 +0800
+@@ -2,6 +2,7 @@
+ /* Copyright 2018 Marty E. Plummer <hanetzer@startmail.com> */
+ /* Copyright 2019 Linaro, Ltd., Rob Herring <robh@kernel.org> */
+ /* Copyright 2019 Collabora ltd. */
++#include <linux/arm-smccc.h>
+ #include <linux/bitfield.h>
+ #include <linux/bitmap.h>
+ #include <linux/delay.h>
+@@ -10,6 +11,7 @@
+ #include <linux/io.h>
+ #include <linux/iopoll.h>
+ #include <linux/mfd/syscon.h>
++#include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_runtime.h>
+@@ -22,6 +24,80 @@
+ #include "panfrost_perfcnt.h"
+ #include "panfrost_regs.h"
+ 
++static unsigned long long shader_present_mask;
++module_param(shader_present_mask, ullong, 0644);
++MODULE_PARM_DESC(shader_present_mask,
++	"Optional shader core bitmask override (0 = auto; Kirin 990 W515 PC probes eFuse)");
++
++#define KIRIN990_EFUSE_FID_GPU_PARTIAL_PASS	0xCA000031UL
++#define KIRIN990_EFUSE_BL31_BASE		0x26d81000ULL
++
++/*
++ * Read the three GPU partial-pass bytes through the vendor EFUSEC SMC, then
++ * translate the abnormal-core bits into shader-core bits. This masks only the
++ * cores the eFuse marks bad, unlike the vendor pairwise conservative clip.
++ */
++static int kirin990_gpu_efuse_bad_mask(struct device *dev, u64 *bad_mask)
++{
++	static const u8 efuse_bit_to_shader[16] = {
++		3, 7, 11, 15, 0, 8, 1, 9,
++		2, 10, 4, 12, 5, 13, 6, 14,
++	};
++	struct device_node *np;
++	struct arm_smccc_res res;
++	phys_addr_t pa;
++	u32 reg[2];
++	u32 abnormal_mask;
++	u8 buf[3];
++	void *map;
++	u64 mask = 0;
++	unsigned int i;
++	int ret;
++
++	np = of_find_compatible_node(NULL, NULL, "hisi,share-memory-efuse");
++	if (!np)
++		return -ENODEV;
++
++	ret = of_property_read_u32_array(np, "reg", reg, ARRAY_SIZE(reg));
++	of_node_put(np);
++	if (ret || reg[1] < sizeof(buf))
++		return -EINVAL;
++
++	pa = (phys_addr_t)KIRIN990_EFUSE_BL31_BASE + reg[0];
++	arm_smccc_smc(KIRIN990_EFUSE_FID_GPU_PARTIAL_PASS, pa, sizeof(buf),
++		      1000, 0, 0, 0, 0, &res);
++	if (res.a0) {
++		dev_warn(dev, "GPU eFuse SMC failed: 0x%lx\n", res.a0);
++		return -EIO;
++	}
++
++	map = memremap(pa, sizeof(buf), MEMREMAP_WB);
++	if (!map)
++		return -ENOMEM;
++	memcpy(buf, map, sizeof(buf));
++	memunmap(map);
++
++	abnormal_mask = ((u32)buf[1] << 5) | ((u32)buf[0] >> 3) |
++			(((u32)buf[2] & 0x7) << 13);
++	if (hweight32(abnormal_mask) > 2) {
++		dev_warn(dev,
++			 "GPU eFuse: unexpected abnormal mask 0x%04x (%u cores)\n",
++			 abnormal_mask, hweight32(abnormal_mask));
++		return -ERANGE;
++	}
++
++	for (i = 0; i < ARRAY_SIZE(efuse_bit_to_shader); i++)
++		if (abnormal_mask & BIT(i))
++			mask |= BIT(efuse_bit_to_shader[i]);
++
++	*bad_mask = mask;
++	dev_info(dev,
++		 "GPU eFuse: bytes=%02x/%02x/%02x abnormal_mask=0x%04x bad_cores=0x%llx\n",
++		 buf[0], buf[1], buf[2], abnormal_mask,
++		 (unsigned long long)mask);
++	return 0;
++}
++
+ static irqreturn_t panfrost_gpu_irq_handler(int irq, void *data)
+ {
+ 	struct panfrost_device *pfdev = data;
+@@ -124,6 +200,31 @@
+ {
+ 	struct device_node *np;
+ 	struct regmap *pctrl;
++	u32 chip_type;
++	u32 coherency_features, coherency_control, l2_mmu_config;
++
++	/*
++	 * Match vendor kbase init for GPU 0x7211 / W515: explicitly disable
++	 * hardware coherency (COHERENCY_NONE=0x1f) and clear the 3-bit
++	 * external read/write limits in L2_MMU_CONFIG.
++	 */
++	coherency_features = gpu_read(pfdev, GPU_COHERENCY_FEATURES);
++	gpu_write(pfdev, GPU_COHERENCY_CONTROL, 0x1F);
++	gpu_write(pfdev, GPU_L2_MMU_CONFIG,
++		  gpu_read(pfdev, GPU_L2_MMU_CONFIG) & 0xFFFC0FFF);
++	coherency_control = gpu_read(pfdev, GPU_COHERENCY_CONTROL);
++	l2_mmu_config = gpu_read(pfdev, GPU_L2_MMU_CONFIG);
++	dev_info(pfdev->dev,
++		 "Kirin GPU regs: COHERENCY_FEATURES=0x%08x "
++		 "COHERENCY_CONTROL=0x%08x L2_MMU_CONFIG=0x%08x\n",
++		 coherency_features, coherency_control, l2_mmu_config);
++
++	if (!of_property_read_u32(pfdev->dev->of_node, "gpu-chip-type",
++				   &chip_type) && chip_type == 2) {
++		gpu_write(pfdev, GPU_PWR_KEY, GPU_PWR_KEY_UNLOCK);
++		gpu_write(pfdev, GPU_PWR_OVERRIDE1, 0xD036206C);
++		dev_info(pfdev->dev, "applied W515 GPU_PWR_OVERRIDE1 quirk\n");
++	}
+ 
+ 	/*
+ 	 * The Kirin 990 integration of the Mali-G76 keeps the GPU RAMs in
+@@ -174,8 +275,14 @@
+ 	if (panfrost_has_hw_feature(pfdev, HW_FEATURE_TLS_HASHING))
+ 		quirks |= SC_TLS_HASH_ENABLE;
+ 
+-	if (quirks)
+-		gpu_write(pfdev, GPU_SHADER_CONFIG, quirks);
++	if (quirks) {
++		u32 raw_shader_cfg = gpu_read(pfdev, GPU_SHADER_CONFIG);
++
++		gpu_write(pfdev, GPU_SHADER_CONFIG, raw_shader_cfg | quirks);
++		dev_info(pfdev->dev,
++			 "GPU_SHADER_CONFIG: raw=0x%08x quirks=0x%08x written=0x%08x\n",
++			 raw_shader_cfg, quirks, raw_shader_cfg | quirks);
++	}
+ 
+ 
+ 	quirks = gpu_read(pfdev, GPU_TILER_CONFIG);
+@@ -280,6 +387,9 @@
+ static void panfrost_gpu_init_features(struct panfrost_device *pfdev)
+ {
+ 	u32 gpu_id, num_js, major, minor, status, rev;
++	u64 raw_shader_present;
++	u64 efuse_bad_cores = 0;
++	u32 chip_type = 0;
+ 	const char *name = "unknown";
+ 	u64 hw_feat = 0;
+ 	u64 hw_issues = hw_issues_all;
+@@ -309,6 +419,31 @@
+ 
+ 	pfdev->features.shader_present = gpu_read(pfdev, GPU_SHADER_PRESENT_LO);
+ 	pfdev->features.shader_present |= (u64)gpu_read(pfdev, GPU_SHADER_PRESENT_HI) << 32;
++	raw_shader_present = pfdev->features.shader_present;
++	if (shader_present_mask) {
++		pfdev->features.shader_present &= shader_present_mask;
++	} else if (of_device_is_compatible(pfdev->dev->of_node,
++					   "hisilicon,kirin990-mali") &&
++		   !of_property_read_u32(pfdev->dev->of_node, "gpu-chip-type",
++					 &chip_type) &&
++		   chip_type == 2) {
++		if (!kirin990_gpu_efuse_bad_mask(pfdev->dev, &efuse_bad_cores)) {
++			pfdev->features.shader_present &= ~efuse_bad_cores;
++		} else {
++			/*
++			 * Keep the W515 bring-up mask if the secure efuse read fails;
++			 * bit11 is confirmed bad on this board, so 0x3fff is unsafe.
++			 */
++			pfdev->features.shader_present &= 0xf7ffULL;
++			dev_warn(pfdev->dev,
++				 "GPU eFuse unavailable, falling back to W515 mask 0xf7ff\n");
++		}
++	}
++	dev_info(pfdev->dev,
++		 "shader_present mask: raw=0x%0llx effective=0x%0llx "
++		 "(module param=0x%llx, efuse_bad=0x%llx)\n",
++		 raw_shader_present, pfdev->features.shader_present,
++		 shader_present_mask, efuse_bad_cores);
+ 
+ 	pfdev->features.tiler_present = gpu_read(pfdev, GPU_TILER_PRESENT_LO);
+ 	pfdev->features.tiler_present |= (u64)gpu_read(pfdev, GPU_TILER_PRESENT_HI) << 32;
+diff -ruN '--exclude=.git' '--exclude=w515' '--exclude=*.bak*' l410_base/drivers/gpu/drm/panfrost/panfrost_mmu.c oldtree_ref/drivers/gpu/drm/panfrost/panfrost_mmu.c
+--- l410_base/drivers/gpu/drm/panfrost/panfrost_mmu.c	2026-10-08 09:41:41.000000000 +0800
++++ oldtree_ref/drivers/gpu/drm/panfrost/panfrost_mmu.c	2026-12-16 22:05:48.449118002 +0800
+@@ -12,6 +12,7 @@
+ #include <linux/iopoll.h>
+ #include <linux/io-pgtable.h>
+ #include <linux/iommu.h>
++#include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/shmem_fs.h>
+@@ -230,6 +231,16 @@
+ 				     ~AS_TRANSTAB_AARCH64_4K_ADDR_MASK))
+ 		return -EINVAL;
+ 
++	/* Kirin 990 vendor kbase uses fixed AArch64 4K MMU attributes */
++	if (of_device_is_compatible(pfdev->dev->of_node,
++				    "hisilicon,kirin990-mali")) {
++		mmu->cfg.transtab = pgtbl_cfg->arm_lpae_s1_cfg.ttbr;
++		mmu->cfg.memattr = 0x00004C8D888D8F88ULL;
++		/* Vendor AS_TRANSCFG = AArch64_4K|PTW_WB|PTW_RA, no INA_BITS */
++		mmu->cfg.transcfg = 0x42000006;
++		return 0;
++	}
++
+ 	mmu->cfg.transtab = pgtbl_cfg->arm_lpae_s1_cfg.ttbr;
+ 
+ 	mmu->cfg.memattr = mair_to_memattr(pgtbl_cfg->arm_lpae_s1_cfg.mair,
+diff -ruN '--exclude=.git' '--exclude=w515' '--exclude=*.bak*' l410_base/drivers/gpu/drm/panfrost/panfrost_regs.h oldtree_ref/drivers/gpu/drm/panfrost/panfrost_regs.h
+--- l410_base/drivers/gpu/drm/panfrost/panfrost_regs.h	2026-10-08 09:41:41.000000000 +0800
++++ oldtree_ref/drivers/gpu/drm/panfrost/panfrost_regs.h	2026-12-16 22:05:48.448200291 +0800
+@@ -105,6 +105,7 @@
+ #define GPU_COHERENCY_FEATURES		0x300	/* (RO) Coherency features present */
+ #define   COHERENCY_ACE_LITE		BIT(0)
+ #define   COHERENCY_ACE			BIT(1)
++#define GPU_COHERENCY_CONTROL		0x304	/* (RW) Coherency mode control */
+ 
+ #define GPU_STACK_PRESENT_LO		0xE00   /* (RO) Core stack present bitmap, low word */
+ #define GPU_STACK_PRESENT_HI		0xE04   /* (RO) Core stack present bitmap, high word */
+diff -ruN '--exclude=.git' '--exclude=w515' '--exclude=*.bak*' l410_base/drivers/mfd/huawei-echub.c oldtree_ref/drivers/mfd/huawei-echub.c
+--- l410_base/drivers/mfd/huawei-echub.c	2026-10-08 09:41:41.000000000 +0800
++++ oldtree_ref/drivers/mfd/huawei-echub.c	2026-12-16 22:33:46.709048365 +0800
+@@ -58,6 +58,8 @@
+ 	u8 dbg_len;
+ };
+ 
++static struct huawei_echub *echub_global;
++
+ static int echub_xfer(struct huawei_echub *ec, u8 *tx, u8 *rx, size_t rx_len)
+ {
+ 	struct i2c_client *client = ec->client;
+@@ -199,6 +201,24 @@
+ }
+ EXPORT_SYMBOL_GPL(huawei_echub_write);
+ 
++/**
++ * huawei_echub_write_cmd() - write an EC register using the probed EC
++ * @reg: EC register (e.g. 0x06b2)
++ * @arg: value/command byte
++ *
++ * Return: 0 on success, -ENODEV if no EC is registered, or another negative
++ * errno from the I2C transfer.
++ */
++int huawei_echub_write_cmd(u16 reg, u8 arg)
++{
++	struct huawei_echub *ec = READ_ONCE(echub_global);
++
++	if (!ec)
++		return -ENODEV;
++	return huawei_echub_write(ec, reg, arg);
++}
++EXPORT_SYMBOL_GPL(huawei_echub_write_cmd);
++
+ /*
+  * debugfs: "stats", and "read" for poking at EC registers:
+  *   echo "0x0280 0x90 1" > read; cat read
+@@ -293,8 +313,20 @@
+ 		.name = "huawei-echub-led",
+ 		.of_compatible = "huawei,echub-keyboard",
+ 	},
++	{
++		.name = "huawei-echub-power",
++		.of_compatible = "huawei,echub-power",
++	},
+ };
+ 
++static void echub_clear_global(void *data)
++{
++	struct huawei_echub *ec = data;
++
++	if (READ_ONCE(echub_global) == ec)
++		WRITE_ONCE(echub_global, NULL);
++}
++
+ static int echub_probe(struct i2c_client *client)
+ {
+ 	struct device *dev = &client->dev;
+@@ -321,6 +353,10 @@
+ 	ret = huawei_echub_write(ec, ECHUB_REG_COMMAND, ECHUB_CMD_OS_ON);
+ 	if (ret)
+ 		dev_warn(dev, "failed to send OS-on message: %d\n", ret);
++	WRITE_ONCE(echub_global, ec);
++	ret = devm_add_action_or_reset(dev, echub_clear_global, ec);
++	if (ret)
++		return ret;
+ 
+ 	echub_debugfs_init(ec);
+ 
+diff -ruN '--exclude=.git' '--exclude=w515' '--exclude=*.bak*' l410_base/drivers/misc/Kconfig oldtree_ref/drivers/misc/Kconfig
+--- l410_base/drivers/misc/Kconfig	2026-10-08 09:41:41.000000000 +0800
++++ oldtree_ref/drivers/misc/Kconfig	2026-12-10 23:21:17.481878532 +0800
+@@ -662,3 +662,10 @@
+ source "drivers/misc/amd-sbi/Kconfig"
+ source "drivers/misc/rp1/Kconfig"
+ endmenu
++
++config W515_DISPLAY_POWER
++	tristate "Huawei W515 display adapter board power sequencer"
++	depends on OF && GPIOLIB
++	help
++	  Powers the DP->HDMI/VGA/eDP adapter board of the Huawei Qingyun
++	  W515 (Kirin 990) desktop via its GPIO rail bank and reset line.
+diff -ruN '--exclude=.git' '--exclude=w515' '--exclude=*.bak*' l410_base/drivers/misc/Makefile oldtree_ref/drivers/misc/Makefile
+--- l410_base/drivers/misc/Makefile	2026-10-08 09:41:41.000000000 +0800
++++ oldtree_ref/drivers/misc/Makefile	2026-12-10 23:21:17.481878532 +0800
+@@ -75,3 +75,4 @@
+ obj-y				+= keba/
+ obj-y				+= amd-sbi/
+ obj-$(CONFIG_MISC_RP1)		+= rp1/
++obj-$(CONFIG_W515_DISPLAY_POWER)	+= w515-display-power.o
+diff -ruN '--exclude=.git' '--exclude=w515' '--exclude=*.bak*' l410_base/drivers/misc/w515-display-power.c oldtree_ref/drivers/misc/w515-display-power.c
+--- l410_base/drivers/misc/w515-display-power.c	1970-01-01 08:00:00.000000000 +0800
++++ oldtree_ref/drivers/misc/w515-display-power.c	2026-12-11 00:28:38.558165530 +0800
+@@ -0,0 +1,114 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Huawei Qingyun W515 (Kirin 990) display adapter board power sequencer.
++ */
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/gpio/consumer.h>
++#include <linux/delay.h>
++#include <linux/regulator/consumer.h>
++
++struct w515_disp_power {
++	struct device *dev;
++	struct gpio_descs *power_gpios;
++	struct gpio_desc *reset_gpio;
++	struct regulator *hdmi_vdd;
++	struct regulator *v1v1;
++};
++
++static int w515_disp_power_on(struct w515_disp_power *p)
++{
++	int i;
++	int ret;
++
++	/* EC LDO rails power rtd2172/ps176; enable them first */
++	if (p->hdmi_vdd) {
++		ret = regulator_enable(p->hdmi_vdd);
++		if (ret)
++			return dev_err_probe(p->dev, ret,
++					     "enable EC_HDMI_VDD_ON failed\n");
++	}
++	if (p->v1v1) {
++		ret = regulator_enable(p->v1v1);
++		if (ret)
++			return dev_err_probe(p->dev, ret,
++					     "enable EC_1V1_EN failed\n");
++	}
++
++	if (p->power_gpios) {
++		for (i = 0; i < p->power_gpios->ndescs; i++) {
++			struct gpio_desc *d = p->power_gpios->desc[i];
++
++			gpiod_direction_output(d, 1);
++			usleep_range(1000, 1500);
++		}
++	}
++
++	if (p->reset_gpio) {
++		gpiod_direction_output(p->reset_gpio, 0);
++		usleep_range(1000, 1500);
++	}
++
++	dev_info(p->dev, "display adapter power-on sequence done\n");
++	return 0;
++}
++
++static int w515_disp_power_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct w515_disp_power *p;
++	int ret;
++
++	p = devm_kzalloc(dev, sizeof(*p), GFP_KERNEL);
++	if (!p)
++		return -ENOMEM;
++	p->dev = dev;
++	platform_set_drvdata(pdev, p);
++
++	/* NOT _optional: -EPROBE_DEFER must propagate so we re-probe
++	 * after echub-power registers the EC LDOs */
++	p->hdmi_vdd = devm_regulator_get(dev, "EC_HDMI_VDD_ON");
++	if (IS_ERR(p->hdmi_vdd))
++		return dev_err_probe(dev, PTR_ERR(p->hdmi_vdd),
++				     "get EC_HDMI_VDD_ON failed\n");
++
++	p->v1v1 = devm_regulator_get(dev, "EC_1V1_EN");
++	if (IS_ERR(p->v1v1))
++		return dev_err_probe(dev, PTR_ERR(p->v1v1),
++				     "get EC_1V1_EN failed\n");
++
++	p->power_gpios = devm_gpiod_get_array(dev, "power", GPIOD_ASIS);
++	if (IS_ERR(p->power_gpios))
++		return dev_err_probe(dev, PTR_ERR(p->power_gpios),
++				     "no power-gpios\n");
++
++	p->reset_gpio = devm_gpiod_get_optional(dev, "reset", GPIOD_ASIS);
++	if (IS_ERR(p->reset_gpio))
++		return dev_err_probe(dev, PTR_ERR(p->reset_gpio),
++				     "no reset-gpios\n");
++
++	ret = w515_disp_power_on(p);
++	if (ret)
++		return ret;
++
++	return 0;
++}
++
++static const struct of_device_id w515_disp_power_of_match[] = {
++	{ .compatible = "huawei,w515-display-power" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, w515_disp_power_of_match);
++
++static struct platform_driver w515_disp_power_driver = {
++	.driver = {
++		.name = "w515-display-power",
++		.of_match_table = w515_disp_power_of_match,
++	},
++	.probe = w515_disp_power_probe,
++};
++module_platform_driver(w515_disp_power_driver);
++
++MODULE_DESCRIPTION("Huawei W515 display adapter board power sequencer");
++MODULE_LICENSE("GPL");
+diff -ruN '--exclude=.git' '--exclude=w515' '--exclude=*.bak*' l410_base/drivers/phy/hisilicon/Kconfig oldtree_ref/drivers/phy/hisilicon/Kconfig
+--- l410_base/drivers/phy/hisilicon/Kconfig	2026-10-08 09:41:41.000000000 +0800
++++ oldtree_ref/drivers/phy/hisilicon/Kconfig	2026-12-11 21:15:09.951712437 +0800
+@@ -2,6 +2,11 @@
+ #
+ # Phy drivers for Hisilicon platforms
+ #
++config PHY_KIRIN990_DP
++	tristate "HiSilicon Kirin 990 DP pass-through PHY"
++	depends on ARM64
++	select GENERIC_PHY
++
+ config PHY_HI6220_USB
+ 	tristate "hi6220 USB PHY support"
+ 	depends on (ARCH_HISI && ARM64) || COMPILE_TEST
+diff -ruN '--exclude=.git' '--exclude=w515' '--exclude=*.bak*' l410_base/drivers/phy/hisilicon/Makefile oldtree_ref/drivers/phy/hisilicon/Makefile
+--- l410_base/drivers/phy/hisilicon/Makefile	2026-10-08 09:41:41.000000000 +0800
++++ oldtree_ref/drivers/phy/hisilicon/Makefile	2026-12-11 21:15:09.951624937 +0800
+@@ -4,6 +4,7 @@
+ obj-$(CONFIG_PHY_HI3670_USB)		+= phy-hi3670-usb3.o
+ obj-$(CONFIG_PHY_HI3670_PCIE)		+= phy-hi3670-pcie.o
+ obj-$(CONFIG_PHY_KIRIN990_USB3)		+= phy-kirin990-usb3.o
++obj-$(CONFIG_PHY_KIRIN990_DP)		+= phy-kirin990-dp.o
+ obj-$(CONFIG_PHY_HISTB_COMBPHY)		+= phy-histb-combphy.o
+ obj-$(CONFIG_PHY_HISI_INNO_USB2)	+= phy-hisi-inno-usb2.o
+ obj-$(CONFIG_PHY_HIX5HD2_SATA)		+= phy-hix5hd2-sata.o
+diff -ruN '--exclude=.git' '--exclude=w515' '--exclude=*.bak*' l410_base/drivers/phy/hisilicon/phy-kirin990-dp.c oldtree_ref/drivers/phy/hisilicon/phy-kirin990-dp.c
+--- l410_base/drivers/phy/hisilicon/phy-kirin990-dp.c	1970-01-01 08:00:00.000000000 +0800
++++ oldtree_ref/drivers/phy/hisilicon/phy-kirin990-dp.c	2026-12-11 21:17:13.749970485 +0800
+@@ -0,0 +1,62 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Kirin 990 DP pass-through PHY. The USB 3.1 / DP combo PHY is shared, and
++ * Build #8 keeps it in the UEFI-configured DP4 state by disabling the USB PHY
++ * driver. This provider only satisfies the devm_of_phy_get() contract; every
++ * op is a no-op so the combo PHY is never reset or reconfigured.
++ */
++
++#include <linux/module.h>
++#include <linux/mod_devicetable.h>
++#include <linux/of.h>
++#include <linux/phy/phy.h>
++#include <linux/platform_device.h>
++
++static int kirin990_dp_phy_init(struct phy *phy) { return 0; }
++static int kirin990_dp_phy_exit(struct phy *phy) { return 0; }
++static int kirin990_dp_phy_power_on(struct phy *phy) { return 0; }
++static int kirin990_dp_phy_power_off(struct phy *phy) { return 0; }
++static int kirin990_dp_phy_configure(struct phy *phy, union phy_configure_opts *opts)
++{
++	return 0;
++}
++
++static const struct phy_ops kirin990_dp_phy_ops = {
++	.init		= kirin990_dp_phy_init,
++	.exit		= kirin990_dp_phy_exit,
++	.power_on	= kirin990_dp_phy_power_on,
++	.power_off	= kirin990_dp_phy_power_off,
++	.configure	= kirin990_dp_phy_configure,
++	.owner		= THIS_MODULE,
++};
++
++static int kirin990_dp_phy_probe(struct platform_device *pdev)
++{
++	struct phy_provider *provider;
++	struct phy *phy;
++
++	phy = devm_phy_create(&pdev->dev, NULL, &kirin990_dp_phy_ops);
++	if (IS_ERR(phy))
++		return PTR_ERR(phy);
++
++	provider = devm_of_phy_provider_register(&pdev->dev, of_phy_simple_xlate);
++	return PTR_ERR_OR_ZERO(provider);
++}
++
++static const struct of_device_id kirin990_dp_phy_of_match[] = {
++	{ .compatible = "hisilicon,kirin990-dp-phy" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, kirin990_dp_phy_of_match);
++
++static struct platform_driver kirin990_dp_phy_driver = {
++	.probe = kirin990_dp_phy_probe,
++	.driver = {
++		.name = "kirin990-dp-phy",
++		.of_match_table = kirin990_dp_phy_of_match,
++	},
++};
++module_platform_driver(kirin990_dp_phy_driver);
++
++MODULE_DESCRIPTION("HiSilicon Kirin 990 DP pass-through PHY");
++MODULE_LICENSE("GPL");
+diff -ruN '--exclude=.git' '--exclude=w515' '--exclude=*.bak*' l410_base/drivers/phy/hisilicon/phy-kirin990-usb3.c oldtree_ref/drivers/phy/hisilicon/phy-kirin990-usb3.c
+--- l410_base/drivers/phy/hisilicon/phy-kirin990-usb3.c	2026-10-08 09:41:41.000000000 +0800
++++ oldtree_ref/drivers/phy/hisilicon/phy-kirin990-usb3.c	2026-12-16 22:33:46.710485869 +0800
+@@ -179,6 +179,7 @@
+ 	struct clk *clks[CLK_NUM];
+ 	struct regulator *vdd33;
+ 	bool cr_started;
++	bool usb2_only;
+ 
+ 	enum tca_mux mux;
+ 	bool flip;
+@@ -621,12 +622,84 @@
+ 		usb2_rmw(p, USB2_MISC_CTRL3, 0, USB2_CTRL3_VREGBYPASS);
+ }
+ 
++static int kirin990_usb2_only_power_on(struct kirin990_usb_phy *p)
++{
++	int ret;
++
++	ret = regulator_enable(p->vdd33);
++	if (ret)
++		return ret;
++
++	ret = kirin990_clk_on(p, CLK_HCLK);
++	if (ret)
++		goto err_vdd;
++
++	ret = kirin990_controller_clks_on(p);
++	if (ret)
++		goto err_hclk;
++
++	ret = clk_set_rate(p->clks[CLK_USB2PHY_REF],
++			   KIRIN990_USB2PHY_REF_RATE);
++	if (ret)
++		goto err_ctrl;
++	ret = kirin990_clk_on(p, CLK_USB2PHY_REF);
++	if (ret)
++		goto err_ctrl;
++	udelay(100);
++
++	/* Wake the USB NoC without resetting the shared misc ctrl block. */
++	kirin990_noc_idle(p, false);
++	kirin990_usb2_vregbypass(p);
++
++	/* 16-bit UTMI at 30 MHz, USB 2.0 PHY only. */
++	usb2_rmw(p, USB2_MISC_CTRL2, USB2_CTRL2_SIDDQ, 0);
++	usb2_rmw(p, USB2_MISC_CTRL0, 0, USB2_CTRL0_UTMI_16BIT);
++	udelay(100);
++	usb2_rmw(p, USB2_MISC_CTRL6, 0, USB2_CTRL6_RESET_N);
++
++	/*
++	 * Release only the DWC3 controller reset (MISC_CFGA0 bit 8).
++	 * MISC_CFGA0_PHY_RESET_N (bit 1) is preserved, as are all
++	 * combo PHY CR/TCA/DP_CTRL registers.
++	 */
++	misc_rmw(p, MISC_CFGA0, 0, MISC_CFGA0_CTRL_RESET_N);
++	udelay(100);
++
++	/* Host-only port: force VBUS valid without touching combo PHY. */
++	misc_rmw(p, MISC_CFG00, 0, MISC_CFG00_VBUSVLD);
++	usb2_rmw(p, USB2_MISC_CTRL0, 0, USB2_CTRL0_VBUSVLD);
++	regmap_write(p->usb2_ctrl, USB2_MISC_CTRL1, p->eye_diagram);
++	mdelay(10);
++
++	dev_info(p->dev, "USB2-only PHY up (combo PHY/DP untouched)\n");
++	return 0;
++
++err_ctrl:
++	kirin990_controller_clks_off(p);
++err_hclk:
++	kirin990_clk_off(p, CLK_HCLK);
++err_vdd:
++	regulator_disable(p->vdd33);
++	return ret;
++}
++
++static void kirin990_usb2_only_power_off(struct kirin990_usb_phy *p)
++{
++	kirin990_clk_off(p, CLK_USB2PHY_REF);
++	kirin990_controller_clks_off(p);
++	kirin990_clk_off(p, CLK_HCLK);
++	regulator_disable(p->vdd33);
++}
++
+ static int kirin990_usb_phy_init(struct phy *phy)
+ {
+ 	struct kirin990_usb_phy *p = phy_get_drvdata(phy);
+ 	u32 clk, rst, noc;
+ 	int ret;
+ 
++	if (p->usb2_only)
++		return kirin990_usb2_only_power_on(p);
++
+ 	/* the USB blocks may be gated here: only look at the system controllers */
+ 	regmap_read(p->mmc0crg, 0x0c, &clk);
+ 	regmap_read(p->mmc0crg, 0x28, &rst);
+@@ -679,6 +752,11 @@
+ {
+ 	struct kirin990_usb_phy *p = phy_get_drvdata(phy);
+ 
++	if (p->usb2_only) {
++		kirin990_usb2_only_power_off(p);
++		return 0;
++	}
++
+ 	kirin990_controller_reset(p);
+ 	kirin990_clk_off(p, CLK_USB2PHY_REF);
+ 	kirin990_controller_clks_off(p);
+@@ -776,31 +854,39 @@
+ 	if (!p)
+ 		return -ENOMEM;
+ 	p->dev = dev;
++	p->usb2_only = of_property_read_bool(dev->of_node, "hisilicon,usb2-only");
+ 
+ 	p->misc = devm_platform_ioremap_resource(pdev, 0);
+ 	if (IS_ERR(p->misc))
+ 		return PTR_ERR(p->misc);
+ 
+-	p->dp_ctrl = kirin990_iomap_phandle(dev, "hisilicon,usb-dp-ctrl", 0, 0);
+-	if (IS_ERR(p->dp_ctrl))
+-		return PTR_ERR(p->dp_ctrl);
+-
+-	/* global registers of the DWC3 core, for the TCA handshake */
+-	p->dwc3 = kirin990_iomap_phandle(dev, "hisilicon,dwc3", 0, 0x10000);
+-	if (IS_ERR(p->dwc3))
+-		return PTR_ERR(p->dwc3);
+-
+-	p->crg = kirin990_get_syscon(dev, "hisilicon,pericrg-syscon");
+-	p->mmc0crg = kirin990_get_syscon(dev, "hisilicon,mmc0crg-syscon");
+-	p->pctrl = kirin990_get_syscon(dev, "hisilicon,pctrl-syscon");
++	if (!p->usb2_only) {
++		p->dp_ctrl = kirin990_iomap_phandle(dev, "hisilicon,usb-dp-ctrl", 0, 0);
++		if (IS_ERR(p->dp_ctrl))
++			return PTR_ERR(p->dp_ctrl);
++
++		/* global registers of the DWC3 core, for the TCA handshake */
++		p->dwc3 = kirin990_iomap_phandle(dev, "hisilicon,dwc3", 0, 0x10000);
++		if (IS_ERR(p->dwc3))
++			return PTR_ERR(p->dwc3);
++
++		p->crg = kirin990_get_syscon(dev, "hisilicon,pericrg-syscon");
++		p->mmc0crg = kirin990_get_syscon(dev, "hisilicon,mmc0crg-syscon");
++		p->pctrl = kirin990_get_syscon(dev, "hisilicon,pctrl-syscon");
++	}
++
+ 	p->sctrl = kirin990_get_syscon(dev, "hisilicon,sctrl-syscon");
+ 	p->pmctrl = kirin990_get_syscon(dev, "hisilicon,pmctrl-syscon");
+ 	p->usb2_ctrl = kirin990_get_syscon(dev, "hisilicon,hsdt-sctrl-syscon");
+-	if (IS_ERR(p->crg) || IS_ERR(p->mmc0crg) || IS_ERR(p->pctrl) ||
+-	    IS_ERR(p->sctrl) || IS_ERR(p->pmctrl) || IS_ERR(p->usb2_ctrl))
++	if (IS_ERR(p->sctrl) || IS_ERR(p->pmctrl) || IS_ERR(p->usb2_ctrl))
++		return -ENODEV;
++	if (!p->usb2_only &&
++	    (IS_ERR(p->crg) || IS_ERR(p->mmc0crg) || IS_ERR(p->pctrl)))
+ 		return -ENODEV;
+ 
+ 	for (i = 0; i < CLK_NUM; i++) {
++		if (p->usb2_only && i == CLK_TCXO)
++			continue;
+ 		p->clks[i] = devm_clk_get(dev, kirin990_usb_clk_names[i]);
+ 		if (IS_ERR(p->clks[i]))
+ 			return dev_err_probe(dev, PTR_ERR(p->clks[i]), "clock %s\n",
+diff -ruN '--exclude=.git' '--exclude=w515' '--exclude=*.bak*' l410_base/drivers/regulator/huawei-echub-power.c oldtree_ref/drivers/regulator/huawei-echub-power.c
+--- l410_base/drivers/regulator/huawei-echub-power.c	1970-01-01 08:00:00.000000000 +0800
++++ oldtree_ref/drivers/regulator/huawei-echub-power.c	2026-12-11 00:17:27.254583087 +0800
+@@ -0,0 +1,135 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Huawei echub EC LDO regulators (display adapter board power).
++ */
++#include <linux/mfd/huawei-echub.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/regulator/driver.h>
++
++struct echub_ldo_desc {
++	const char *name;
++	u8 cmd_off;
++};
++
++static const struct echub_ldo_desc echub_ldos[] = {
++	{ "LDO0", 0x50 }, { "LDO1", 0x52 }, { "LDO2", 0x54 },
++	{ "LDO3", 0x56 }, { "LDO4", 0x58 }, { "LDO5", 0x5a },
++	{ "LDO6", 0x5c },
++};
++
++struct echub_ldo {
++	struct huawei_echub *ec;
++	u8 cmd_off;
++};
++
++static int echub_ldo_enable(struct regulator_dev *rdev)
++{
++	struct echub_ldo *ldo = rdev_get_drvdata(rdev);
++
++	return huawei_echub_write(ldo->ec, ECHUB_REG_COMMAND, ldo->cmd_off + 1);
++}
++
++static int echub_ldo_disable(struct regulator_dev *rdev)
++{
++	struct echub_ldo *ldo = rdev_get_drvdata(rdev);
++
++	return huawei_echub_write(ldo->ec, ECHUB_REG_COMMAND, ldo->cmd_off);
++}
++
++static const struct regulator_ops echub_ldo_ops = {
++	.enable  = echub_ldo_enable,
++	.disable = echub_ldo_disable,
++};
++
++static int echub_power_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct device_node *regs, *child;
++	struct huawei_echub *ec;
++	int i;
++
++	ec = dev_get_drvdata(dev->parent);
++	if (!ec)
++		return dev_err_probe(dev, -EINVAL, "no parent EC\n");
++
++	regs = of_get_child_by_name(dev->of_node, "regulators");
++	if (!regs)
++		return dev_err_probe(dev, -ENODEV, "no regulators sub-node\n");
++
++	for_each_child_of_node(regs, child) {
++		struct echub_ldo *ldo;
++		struct regulator_desc *desc;
++		struct regulator_config cfg = {
++			.dev = dev,
++			.of_node = child,
++		};
++		const char *rname;
++
++		for (i = 0; i < ARRAY_SIZE(echub_ldos); i++)
++			if (of_node_name_eq(child, echub_ldos[i].name))
++				break;
++		if (i == ARRAY_SIZE(echub_ldos)) {
++			dev_warn(dev, "skip unknown LDO node %s\n",
++				 child->full_name);
++			continue;
++		}
++
++		ldo = devm_kzalloc(dev, sizeof(*ldo), GFP_KERNEL);
++		if (!ldo) {
++			of_node_put(regs);
++			return -ENOMEM;
++		}
++		ldo->ec = ec;
++		ldo->cmd_off = echub_ldos[i].cmd_off;
++		cfg.driver_data = ldo;
++
++		/* regulator core keeps rdev->desc pointing at desc, so it
++		 * must outlive probe(): allocate it from devm */
++		desc = devm_kzalloc(dev, sizeof(*desc), GFP_KERNEL);
++		if (!desc) {
++			of_node_put(regs);
++			return -ENOMEM;
++		}
++		desc->ops = &echub_ldo_ops;
++		desc->type = REGULATOR_VOLTAGE;
++
++		if (!of_property_read_string(child, "regulator-name", &rname) &&
++		    rname) {
++			desc->name = devm_kstrdup(dev, rname, GFP_KERNEL);
++			if (!desc->name) {
++				of_node_put(regs);
++				return -ENOMEM;
++			}
++		} else {
++			desc->name = echub_ldos[i].name;
++		}
++
++		if (IS_ERR(devm_regulator_register(dev, desc, &cfg))) {
++			of_node_put(regs);
++			return dev_err_probe(dev, -EINVAL,
++					     "register %s failed\n", desc->name);
++		}
++	}
++	of_node_put(regs);
++	return 0;
++}
++
++static const struct of_device_id echub_power_of_match[] = {
++	{ .compatible = "huawei,echub-power" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, echub_power_of_match);
++
++static struct platform_driver echub_power_driver = {
++	.driver = {
++		.name = "huawei-echub-power",
++		.of_match_table = echub_power_of_match,
++	},
++	.probe = echub_power_probe,
++};
++module_platform_driver(echub_power_driver);
++
++MODULE_DESCRIPTION("Huawei echub EC LDO regulators");
++MODULE_LICENSE("GPL");
+diff -ruN '--exclude=.git' '--exclude=w515' '--exclude=*.bak*' l410_base/drivers/regulator/Kconfig oldtree_ref/drivers/regulator/Kconfig
+--- l410_base/drivers/regulator/Kconfig	2026-10-08 09:41:41.000000000 +0800
++++ oldtree_ref/drivers/regulator/Kconfig	2026-12-10 20:02:53.099071855 +0800
+@@ -1838,3 +1838,10 @@
+ 	  for LCD display panel.
+ 
+ endif
++
++config REGULATOR_HUAWEI_ECHUB
++	tristate "Huawei echub EC LDO regulators"
++	depends on MFD_HUAWEI_ECHUB
++	help
++	  LDO regulators of the Huawei echub embedded controller, powering the
++	  ps176 (DP->HDMI) and lt9711a (DP->VGA) display adapter board.
+diff -ruN '--exclude=.git' '--exclude=w515' '--exclude=*.bak*' l410_base/drivers/regulator/Makefile oldtree_ref/drivers/regulator/Makefile
+--- l410_base/drivers/regulator/Makefile	2026-10-08 09:41:41.000000000 +0800
++++ oldtree_ref/drivers/regulator/Makefile	2026-12-10 20:02:53.099071855 +0800
+@@ -214,3 +214,4 @@
+ obj-$(CONFIG_REGULATOR_WM8994) += wm8994-regulator.o
+ 
+ ccflags-$(CONFIG_REGULATOR_DEBUG) += -DDEBUG
++obj-$(CONFIG_REGULATOR_HUAWEI_ECHUB) += huawei-echub-power.o
+diff -ruN '--exclude=.git' '--exclude=w515' '--exclude=*.bak*' l410_base/drivers/soc/hisilicon/l410-deadman.c oldtree_ref/drivers/soc/hisilicon/l410-deadman.c
+--- l410_base/drivers/soc/hisilicon/l410-deadman.c	2026-10-08 09:41:41.000000000 +0800
++++ oldtree_ref/drivers/soc/hisilicon/l410-deadman.c	2026-12-09 00:47:30.139314952 +0800
+@@ -33,7 +33,7 @@
+ 
+ #include <asm/irq.h>
+ 
+-#define WDT0_BASE	0xfe026000
++#define WDT0_BASE	0xffa26000
+ #define WDT0_RATE	32768
+ 
+ #define WDTLOAD		0x000
+diff -ruN '--exclude=.git' '--exclude=w515' '--exclude=*.bak*' l410_base/drivers/usb/misc/huawei-hw-usb-hub.c oldtree_ref/drivers/usb/misc/huawei-hw-usb-hub.c
+--- l410_base/drivers/usb/misc/huawei-hw-usb-hub.c	1970-01-01 08:00:00.000000000 +0800
++++ oldtree_ref/drivers/usb/misc/huawei-hw-usb-hub.c	2026-12-16 22:33:46.711762955 +0800
+@@ -0,0 +1,103 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Huawei hw_usb_hub power/reset control (Qingyun W515, product_type 2).
++ *
++ * Vendor sequence:
++ *   off: EC 0x06b2=0x67, back hub reset GPIO low, delay 201 ms
++ *   on:  back hub reset GPIO high, EC 0x06b2=0x66
++ *
++ * The firmware DT uses raw vendor numbers (back_hub_reset_gpio = <105>,
++ * hub_bpwr_gpio = <114>), which are not Linux global GPIO numbers.
++ * 40-usb.dtsi adds standard GPIO properties for the real PL061 controllers.
++ */
++
++#include <linux/delay.h>
++#include <linux/err.h>
++#include <linux/gpio/consumer.h>
++#include <linux/mfd/huawei-echub.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++
++#define HW_USB_HUB_PRODUCT_TYPE		2
++#define HW_USB_HUB_REG_LGA		0x06b2
++#define HW_USB_HUB_LGA_ON		0x66
++#define HW_USB_HUB_LGA_OFF		0x67
++#define HW_USB_HUB_POWER_OFF_DELAY_MS	201
++
++struct huawei_hw_usb_hub {
++	struct gpio_desc *reset_gpio;	/* GPIO105, back_hub_reset_gpio */
++	struct gpio_desc *bpwr_gpio;	/* GPIO114, hub_bpwr_gpio */
++};
++
++static int huawei_hw_usb_hub_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct huawei_hw_usb_hub *hub;
++	u32 product_type;
++	int ret;
++
++	ret = of_property_read_u32(dev->of_node, "product_type", &product_type);
++	if (ret)
++		return dev_err_probe(dev, ret, "missing product_type\n");
++
++	if (product_type != HW_USB_HUB_PRODUCT_TYPE) {
++		dev_info(dev, "product_type %u not handled, skipping power sequence\n",
++			 product_type);
++		return 0;
++	}
++
++	hub = devm_kzalloc(dev, sizeof(*hub), GFP_KERNEL);
++	if (!hub)
++		return -ENOMEM;
++
++	/* Request as-is so the vendor off sequence order can be matched. */
++	hub->reset_gpio = devm_gpiod_get(dev, "back-hub-reset", GPIOD_ASIS);
++	if (IS_ERR(hub->reset_gpio))
++		return dev_err_probe(dev, PTR_ERR(hub->reset_gpio),
++				     "no back-hub-reset GPIO\n");
++
++	/* Not driven in product_type 2; claim without changing direction/value. */
++	hub->bpwr_gpio = devm_gpiod_get(dev, "hub-bpwr", GPIOD_ASIS);
++	if (IS_ERR(hub->bpwr_gpio))
++		return dev_err_probe(dev, PTR_ERR(hub->bpwr_gpio),
++				     "no hub-bpwr GPIO\n");
++
++	ret = huawei_echub_write_cmd(HW_USB_HUB_REG_LGA, HW_USB_HUB_LGA_OFF);
++	if (ret == -ENODEV)
++		return -EPROBE_DEFER;
++	if (ret)
++		return dev_err_probe(dev, ret, "EC hub power-off failed\n");
++
++	ret = gpiod_direction_output(hub->reset_gpio, 0);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to assert hub reset\n");
++	msleep(HW_USB_HUB_POWER_OFF_DELAY_MS);
++
++	/* Vendor on sequence: GPIO105=1 first, then EC 0x06b2=0x66. */
++	gpiod_set_value_cansleep(hub->reset_gpio, 1);
++	ret = huawei_echub_write_cmd(HW_USB_HUB_REG_LGA, HW_USB_HUB_LGA_ON);
++	if (ret)
++		return dev_err_probe(dev, ret, "EC hub power-on failed\n");
++
++	dev_info(dev, "rear USB hub powered on\n");
++	return 0;
++}
++
++static const struct of_device_id huawei_hw_usb_hub_of_match[] = {
++	{ .compatible = "huawei,hw_usb_hub" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, huawei_hw_usb_hub_of_match);
++
++static struct platform_driver huawei_hw_usb_hub_driver = {
++	.probe = huawei_hw_usb_hub_probe,
++	.driver = {
++		.name = "huawei-hw-usb-hub",
++		.of_match_table = huawei_hw_usb_hub_of_match,
++	},
++};
++module_platform_driver(huawei_hw_usb_hub_driver);
++
++MODULE_DESCRIPTION("Huawei hw_usb_hub power/reset control");
++MODULE_LICENSE("GPL");
+diff -ruN '--exclude=.git' '--exclude=w515' '--exclude=*.bak*' l410_base/drivers/usb/misc/Kconfig oldtree_ref/drivers/usb/misc/Kconfig
+--- l410_base/drivers/usb/misc/Kconfig	2026-10-08 09:41:41.000000000 +0800
++++ oldtree_ref/drivers/usb/misc/Kconfig	2026-12-16 22:33:46.709861909 +0800
+@@ -359,3 +359,15 @@
+ 	  during hub start-up configuration stage. It is must to enable this
+ 	  option on AMD Kria KR260 Robotics Starter Kit as this hub is
+ 	  connected to USB-SD converter which mounts the root filesystem.
++
++config USB_HUAWEI_HW_USB_HUB
++	tristate "Huawei hw_usb_hub power/reset control"
++	depends on USB && OF && GPIOLIB && MFD_HUAWEI_ECHUB
++	help
++	  Power and reset sequencing for the Huawei rear-panel USB hub
++	  (huawei,hw_usb_hub). Product type 2 uses EC command 0x06b2 to
++	  switch the hub 5 V rail and GPIO105 as the hub reset line.
++	  Required on Huawei Qingyun W515 desktop systems.
++
++	  To compile this driver as a module, choose M here: the module
++	  will be called huawei-hw-usb-hub.
+diff -ruN '--exclude=.git' '--exclude=w515' '--exclude=*.bak*' l410_base/drivers/usb/misc/Makefile oldtree_ref/drivers/usb/misc/Makefile
+--- l410_base/drivers/usb/misc/Makefile	2026-10-08 09:41:41.000000000 +0800
++++ oldtree_ref/drivers/usb/misc/Makefile	2026-12-16 22:33:46.710144722 +0800
+@@ -35,3 +35,4 @@
+ obj-$(CONFIG_USB_LINK_LAYER_TEST)	+= lvstest.o
+ obj-$(CONFIG_BRCM_USB_PINMAP)		+= brcmstb-usb-pinmap.o
+ obj-$(CONFIG_USB_ONBOARD_DEV)		+= onboard_usb_dev.o
++obj-$(CONFIG_USB_HUAWEI_HW_USB_HUB)	+= huawei-hw-usb-hub.o
+diff -ruN '--exclude=.git' '--exclude=w515' '--exclude=*.bak*' l410_base/include/drm/bridge/dw_dp.h oldtree_ref/include/drm/bridge/dw_dp.h
+--- l410_base/include/drm/bridge/dw_dp.h	2026-10-08 09:41:41.000000000 +0800
++++ oldtree_ref/include/drm/bridge/dw_dp.h	2026-12-11 21:13:55.615130907 +0800
+@@ -20,6 +20,7 @@
+ struct dw_dp_plat_data {
+ 	u32 max_link_rate;
+ 	u8 pixel_mode;
++	bool skip_link_train;
+ };
+ 
+ struct dw_dp *dw_dp_bind(struct device *dev, struct drm_encoder *encoder,
+diff -ruN '--exclude=.git' '--exclude=w515' '--exclude=*.bak*' l410_base/include/linux/mfd/huawei-echub.h oldtree_ref/include/linux/mfd/huawei-echub.h
+--- l410_base/include/linux/mfd/huawei-echub.h	2026-10-08 09:41:41.000000000 +0800
++++ oldtree_ref/include/linux/mfd/huawei-echub.h	2026-12-16 22:33:46.709554616 +0800
+@@ -39,6 +39,7 @@
+ 
+ int huawei_echub_read(struct huawei_echub *ec, u16 reg, u8 arg, u8 *data, size_t len);
+ int huawei_echub_write(struct huawei_echub *ec, u16 reg, u8 arg);
++int huawei_echub_write_cmd(u16 reg, u8 arg);
+ 
+ static inline int huawei_echub_read_u8(struct huawei_echub *ec, u16 reg, u8 arg)
+ {

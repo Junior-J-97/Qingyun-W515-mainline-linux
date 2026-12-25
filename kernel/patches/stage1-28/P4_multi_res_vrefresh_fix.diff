@@ -1,0 +1,11 @@
+--- drivers/gpu/drm/hisilicon/kirin990/kirin990_power.c.pre-fix	2026-12-23 13:27:03.945479044 +0800
++++ drivers/gpu/drm/hisilicon/kirin990/kirin990_power.c	2026-12-23 13:38:46.604321101 +0800
+@@ -336,7 +336,7 @@
+ 			 target, ret, got);
+ 	else
+ 		drm_info(&k->drm, "clk_edc0 %lu -> %lu for %dx%d@%d\n",
+-			 k->pri_rate, got, m->hdisplay, m->vdisplay, m->vrefresh);
++			 k->pri_rate, got, m->hdisplay, m->vdisplay, drm_mode_vrefresh(m));
+ 	k->pri_rate = got;
+ }
+ 

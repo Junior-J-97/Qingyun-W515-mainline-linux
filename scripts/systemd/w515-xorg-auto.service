@@ -1,0 +1,10 @@
+[Unit]
+Description=Auto-configure Xorg DRM device for W515 (4.19 / 6.18)
+Before=display-manager.service lightdm.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/setup-w515-xorg.sh
+
+[Install]
+WantedBy=graphical.target

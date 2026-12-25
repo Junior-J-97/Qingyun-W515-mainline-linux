@@ -1,0 +1,96 @@
+--- a/drivers/phy/hisilicon/phy-kirin990-usb3.c
++++ b/drivers/phy/hisilicon/phy-kirin990-usb3.c
+@@ -54,6 +54,8 @@
+ #define  TCA_TCPC_LOW_POWER_EN		BIT(3)
+ #define  TCA_TCPC_VALID			BIT(4)
+ #define  TCA_TCPC_MASK			GENMASK(4, 0)
++#define TCA_CFG0			(TCA_BASE + 0x20)
++#define  TCA_CFG0_RESET_PULSE		BIT(0)
+ #define TCA_CTRLSYNCMODE_CFG1		(TCA_BASE + 0x24)
+ #define  TCA_XA_TIMEOUT_DEFAULT		0x927c
+ #define TCA_CTRLSYNCMODE_DBG0		(TCA_BASE + 0x28)
+@@ -183,6 +185,8 @@
+ 	struct clk *clk_mmc_usbdp;
+ 	bool cr_started;
+ 	bool usb2_only;
++	enum tca_mux cur_mux;
++	bool cur_mux_valid;
+ 
+ 	enum tca_mux mux;
+ 	bool flip;
+@@ -436,8 +440,13 @@
+ 	writel(0xffff, p->misc + TCA_INTR_STS);
+ 
+ 	misc_rmw(p, TCA_TCPC, TCA_TCPC_LOW_POWER_EN, 0);
+-	udelay(2);
++	usleep_range(8600, 9000);
+ 	writel(2 * TCA_XA_TIMEOUT_DEFAULT, p->misc + TCA_CTRLSYNCMODE_CFG1);
++	/* vendor combophy_poweron() ends with tca_mode_switch(0, arg) and
++	 * INTR_STS=3; the actual switch is issued by kirin990_tca_switch()
++	 * from kirin990_usb_phy_init(), so keep the final ack parity here.
++	 */
++	writel(3, p->misc + TCA_INTR_STS);
+ out:
+ 	release_firmware(fw);
+ 	return ret;
+@@ -494,6 +503,20 @@
+  * and allowed to put its PIPE interface into P3 while the TCA reconfigures
+  * the lanes.
+  */
++
++static int kirin990_tca_wait_p3(struct kirin990_usb_phy *p, const char *what)
++{
++	u32 v = 0;
++	int ret;
++
++	ret = readl_poll_timeout(p->misc + TCA_PSTATE, v,
++				 v == TCA_PSTATE_ALL_P3, 10000, 500000);
++	if (ret)
++		dev_warn(p->dev, "TCA PSTATE not all P3 (%s): %#x\n",
++			 what, v);
++	return ret;
++}
++
+ static int kirin990_tca_switch(struct kirin990_usb_phy *p, enum tca_mux mux)
+ {
+ 	u32 v, sts = 0;
+@@ -513,10 +536,17 @@
+ 	v = readl(p->dwc3 + DWC3_GUSB3PIPECTL0);
+ 	writel(v | DWC3_GUSB3PIPECTL_SUSPHY, p->dwc3 + DWC3_GUSB3PIPECTL0);
+ 
+-	if (mux == TCA_MUX_NC &&
+-	    readl_poll_timeout(p->misc + TCA_PSTATE, v, v == TCA_PSTATE_ALL_P3,
+-			       10000, 500000))
+-		dev_dbg(p->dev, "PSTATE %#x before disconnect\n", v);
++	if (kirin990_tca_wait_p3(p, "before switch")) {
++		ret = -ETIMEDOUT;
++		goto out;
++	}
++	if (p->cur_mux_valid && p->cur_mux == TCA_MUX_NC &&
++	    mux == TCA_MUX_DP4) {
++		/* vendor special case: NC -> DP4 needs a CFG0 bit0 pulse */
++		misc_rmw(p, TCA_CFG0, 0, TCA_CFG0_RESET_PULSE);
++		msleep(2);
++		misc_rmw(p, TCA_CFG0, TCA_CFG0_RESET_PULSE, 0);
++	}
+ 
+ 	v = readl(p->misc + TCA_PSTATE);
+ 	if (!v) {
+@@ -538,6 +568,8 @@
+ 				   sts & (TCA_INTR_XA_ACK | TCA_INTR_XA_TIMEOUT),
+ 				   5000, 600000);
+ 		if (sts & TCA_INTR_XA_ACK) {
++			p->cur_mux = mux;
++			p->cur_mux_valid = true;
+ 			ret = 0;
+ 			break;
+ 		}
+@@ -1002,6 +1034,8 @@
+ 		return dev_err_probe(dev, PTR_ERR(p->vdd33), "usb_phy_ldo_33v\n");
+ 
+ 	kirin990_usb_phy_parse(p);
++	p->cur_mux = readl(p->misc + TCA_TCPC) & TCA_TCPC_MUX;
++	p->cur_mux_valid = true;
+ 
+ 	phy = devm_phy_create(dev, NULL, &kirin990_usb_phy_ops);
+ 	if (IS_ERR(phy))
